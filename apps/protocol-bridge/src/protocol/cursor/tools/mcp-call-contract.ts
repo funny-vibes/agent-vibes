@@ -1,4 +1,9 @@
 import type { McpToolDef } from "./cursor-request-parser"
+import { fromJson, type JsonObject } from "@bufbuild/protobuf"
+import {
+  McpSymbolicPathArgumentSchema,
+  type McpSymbolicPathArgument,
+} from "../../../gen/agent/v1_pb"
 
 const EMPTY_MCP_INPUT_SCHEMA = {
   type: "object",
@@ -25,6 +30,23 @@ export interface ResolvedMcpCallFields {
   providerIdentifier: string
   serverIdentifier: string
   rawArgs: Record<string, unknown>
+  symbolicPathArguments: McpSymbolicPathArgument[]
+}
+
+export function parseMcpSymbolicPathArguments(
+  value: unknown
+): McpSymbolicPathArgument[] {
+  if (value === undefined) return []
+  if (!Array.isArray(value))
+    throw new Error("MCP symbolic_path_arguments must be an array")
+  return value.map((entry: unknown) => {
+    if (!entry || typeof entry !== "object")
+      throw new Error("Invalid MCP symbolic path argument")
+    const record: Record<string, unknown> = { ...entry }
+    for (const key of ["sizeBytes", "size_bytes"])
+      if (typeof record[key] === "bigint") record[key] = record[key].toString()
+    return fromJson(McpSymbolicPathArgumentSchema, record as JsonObject)
+  })
 }
 
 /**
@@ -404,5 +426,8 @@ export function resolveMcpCallFields(
     providerIdentifier,
     serverIdentifier,
     rawArgs: extractMcpRawArguments(args),
+    symbolicPathArguments: parseMcpSymbolicPathArguments(
+      args.symbolicPathArguments ?? args.symbolic_path_arguments
+    ),
   }
 }

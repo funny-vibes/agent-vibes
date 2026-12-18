@@ -14,23 +14,23 @@ English | [中文](README_zh.md)
 </p>
 
 <p align="center">
-  <strong>Unified Agent Gateway</strong> — Use
+  <strong>AI coding backends for Cursor</strong> — Connect
   <strong>Antigravity</strong>, <strong>Codex</strong>, and
-  <strong>Kiro (AWS)</strong> AI backends with
-  <strong>Claude Code CLI</strong> and <strong>Cursor IDE</strong>.
+  <strong>Kiro (AWS)</strong> to <strong>Cursor IDE</strong>,
+  with support for <strong>Claude Code CLI</strong>.
 </p>
 
 ## Overview
 
-Agent Vibes is a unified agent gateway for AI coding clients.
-It not only translates protocols between clients and backends,
-but also implements Cursor's native ConnectRPC/gRPC agent channel with the full streaming tool loop,
-while routing requests across Antigravity, Claude-compatible, Codex, OpenAI-compatible, and Kiro (AWS CodeWhisperer) backends.
+Agent Vibes connects Cursor to Antigravity, Codex, Claude-compatible, and Kiro backends
+through an extension and a local bridge. It supports streaming conversations and
+tool calls in Cursor Agent, with account management, model selection, and quota
+views. Claude Code CLI is also supported.
 
 **Clients** (front-end):
 
-- **Claude Code CLI** — Anthropic API
 - **Cursor IDE** — Protocol-compatible ConnectRPC/gRPC implementation
+- **Claude Code CLI** — Anthropic API
 
 **Backends** (back-end):
 
@@ -156,7 +156,7 @@ Follow these steps in order:
 For the Cursor client side, a free account is enough. No paid Cursor plan is required.
 
 One-click download + install from [GitHub Releases](https://github.com/funny-vibes/agent-vibes/releases):
-Compatible Cursor version: `3.20.17`.
+Compatible Cursor version: `3.35.4`.
 
 #### macOS Apple Silicon
 
@@ -383,30 +383,6 @@ Configuration:
 codex --login
 agent-vibes sync --codex
 ```
-
-The same Codex OAuth pool powers ChatGPT Web Live at
-`POST /v1/realtime/calls`. A synchronized OAuth account already contains the
-required access/refresh tokens. Optional Web Live account metadata belongs in
-the same `codex-accounts.json` entry:
-
-```json
-{
-  "accounts": [
-    {
-      "label": "chatgpt-plus",
-      "accessToken": "...",
-      "refreshToken": "...",
-      "accountId": "...",
-      "proxyUrl": "http://127.0.0.1:7897",
-      "deviceId": "58c4f084-baa7-43ed-897e-92497a1d26f0"
-    }
-  ]
-}
-```
-
-`deviceId` is optional; Agent Vibes derives a stable per-account value when it
-is absent. Web Live follows the Codex pool's token refresh, round-robin,
-per-account proxy, cooldown, disablement, hot reload, and persistence rules.
 
 - OpenAI-compatible file: `~/.agent-vibes/data/openai-compat-accounts.json`
 
@@ -759,25 +735,26 @@ agent-vibes/
 
 ## API Endpoints
 
-| Path                           | Method | Protocol                 | Description              |
-| ------------------------------ | ------ | ------------------------ | ------------------------ |
-| `/v1/messages`                 | POST   | Anthropic API (SSE)      | Claude Code CLI          |
-| `/v1/messages/count_tokens`    | POST   | Anthropic API            | Count request tokens     |
-| `/v1/web-gpt/chat/completions` | POST   | OpenAI Chat API          | ChatGPT web quota (text) |
-| `/v1/web-gpt/responses`        | POST   | OpenAI Responses API     | ChatGPT web quota (text) |
-| `/v1/web-gpt/models`           | GET    | REST JSON                | Web model list           |
-| `/v1/realtime/calls`           | POST   | WebRTC SDP               | ChatGPT OAuth voice      |
-| `/agent.v1.AgentService/Run`   | POST   | ConnectRPC (HTTP/2 BiDi) | Cursor IDE (Agent mode)  |
-| `/v1/models`                   | GET    | REST JSON                | Anthropic model list     |
-| `/v1/anthropic/models`         | GET    | REST JSON                | List available models    |
-| `/health`                      | GET    | REST JSON                | Health check             |
-| `/docs`                        | GET    | Swagger UI               | API documentation        |
+The local bridge uses port `2026` by default (Swagger UI at `/docs` when running from source). Set `BRIDGE_MODE=gateway` to run in pure API relay mode without Cursor protocol routes.
 
-`/v1/realtime/calls` exchanges a browser WebRTC SDP offer for an SDP answer
-using a configured ChatGPT OAuth account. It never uses a Platform API key and
-requires `PROXY_API_KEY`. The WebRTC audio and ChatGPT Web Live events flow
-directly between the browser and ChatGPT after signaling. Accounts without Web
-Live availability receive a standard OpenAI error envelope.
+<!-- markdownlint-disable MD060 -->
+
+| Domain         | Path                                                                                       | Method                    | Auth                                                     | Purpose                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------ | ------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Cursor IDE     | `/agent.v1.AgentService/Run` (and `agent.v1.*` / `aiserver.v1.*`)                          | POST                      | Cursor client                                            | Cursor Agent BiDi stream, diff review, BugBot, and official passthrough   |
+| Anthropic      | `/v1/messages`, `/v1/messages/count_tokens`                                                | POST                      | `PROXY_API_KEY` (optional locally)                       | Claude Code / Anthropic-compatible chat & token counting                  |
+| OpenAI         | `/v1/chat/completions`, `/v1/responses`, `/v1/completions`                                 | POST                      | `PROXY_API_KEY` (optional locally)                       | OpenAI Chat, Responses, and legacy completions                            |
+| Images         | `/v1/images/generations`, `/v1/images/edits`, `/v1/images/jobs/{id}`                       | POST / GET                | `PROXY_API_KEY` (required)                               | Sync/async image generation & reference-image editing                     |
+| Audio          | `/v1/audio/transcriptions`, `/v1/audio/speech`                                             | POST                      | `PROXY_API_KEY` (required)                               | File STT (`multipart/form-data`) & TTS audio streaming                    |
+| Realtime Voice | `/v1/realtime/calls`, `/v1/realtime/calls/{id}`                                            | POST / GET / DELETE       | `PROXY_API_KEY` (required)                               | Codex WebRTC SDP voice calls (`gpt-live*`)                                |
+| Google Gemini  | `/v1beta/models`, `/v1[beta]/models/{model}:{method}`                                      | GET / POST                | `PROXY_API_KEY` (optional locally)                       | Gemini SDK `generateContent`, `streamGenerateContent`, `countTokens`      |
+| MCP            | `/mcp`, `/mcp/{token}`, `WS /mcp/agent`                                                    | GET / POST / WS           | `MCP_API_KEY` (required)                                 | Streamable HTTP MCP server & WebSocket editor relay                       |
+| Models         | `/v1/models`, `/v1/anthropic/models`                                                       | GET                       | `PROXY_API_KEY` (optional locally)                       | Unified model list (auto-adapts to Google format on `x-goog-api-key`)     |
+| Routing        | `/v1/routing/codex/availability`                                                           | GET                       | `PROXY_API_KEY` (required)                               | Cache-only Codex routing availability                                     |
+| Health & Ops   | `/health`, `/pool/*`, `/quota/*`, `/usage/*`, `/maintenance/clear-cache`, `/api/context/*` | GET / POST / DELETE       | `/health` public; others loopback or `PROXY_API_KEY`     | Health check, pool/quota/usage observability, cache & session context ops |
+| Local Control  | `/api/claude/*`, `/api/kiro/*`, `/api/antigravity/*`, `/api/agent-input/*`                 | GET / POST / PUT / DELETE | Direct loopback only (+ control token for `agent-input`) | Local IDE/CLI credential sync, OAuth flows, and workspace/branch control  |
+
+<!-- markdownlint-enable MD060 -->
 
 ## Tech Stack
 

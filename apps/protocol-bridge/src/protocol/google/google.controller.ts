@@ -18,7 +18,9 @@ import type { GoogleGenerateContentRequest } from "./google-translator"
 @ApiTags("Google Generative Language API")
 @Controller()
 @UseGuards(ApiKeyGuard)
+@ApiSecurity("google-api-key")
 @ApiSecurity("api-key")
+@ApiSecurity("bearer")
 export class GoogleController {
   constructor(private readonly googleProtocolService: GoogleProtocolService) {}
 

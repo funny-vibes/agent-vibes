@@ -3,7 +3,7 @@ import { AsyncLocalStorage } from "node:async_hooks"
 import {
   projectionOwnerStorageKey,
   type ProjectionOwner,
-} from "../protocol/cursor/session/projection-owner"
+} from "./projection-owner"
 
 interface ContextMutationScope {
   ownerKey: string

@@ -46,12 +46,41 @@ export function toUpstreamRequestAbortedError(
   if (error instanceof UpstreamRequestAbortedError) {
     return error
   }
-  if (!abortSignal?.aborted || !isAbortLikeError(error)) {
+  if (!abortSignal?.aborted) {
     return null
   }
-  return new UpstreamRequestAbortedError(
-    resolveAbortMessage(abortSignal, defaultMessage)
-  )
+  // In Node 24 / undici, aborting a fetch or body stream with a custom reason
+  // (e.g. `controller.abort(new Error("turn cancelled: subagent-killed(...)"))`
+  // or a string reason) rejects with that reason directly (or a TypeError
+  // "terminated" wrapping it) rather than a DOMException named "AbortError".
+  // Treat any non-HTTP error raised while the caller's AbortSignal is already
+  // aborted as a client abort so cancelling/killing a turn or subagent never
+  // poisons the upstream account pool with a fake 504 cooldown.
+  const hasNumericStatusCode =
+    typeof error === "object" &&
+    error !== null &&
+    "statusCode" in error &&
+    typeof (error as { statusCode?: unknown }).statusCode === "number"
+  const cause =
+    typeof error === "object" && error !== null && "cause" in error
+      ? (error as { cause?: unknown }).cause
+      : undefined
+  const matchesAbortReason =
+    abortSignal.reason !== undefined &&
+    (error === abortSignal.reason || cause === abortSignal.reason)
+
+  if (
+    isAbortLikeError(error) ||
+    isAbortLikeError(cause) ||
+    matchesAbortReason ||
+    typeof error === "string" ||
+    (error instanceof Error && !hasNumericStatusCode)
+  ) {
+    return new UpstreamRequestAbortedError(
+      resolveAbortMessage(abortSignal, defaultMessage)
+    )
+  }
+  return null
 }
 
 export function combineAbortSignals(

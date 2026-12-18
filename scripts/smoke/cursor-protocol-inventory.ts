@@ -48,7 +48,6 @@ const toolCallFamilies = Object.freeze(
       scm_pr_cloud: [],
       reporting: [],
       grind: [],
-      pi: [],
       conversation: [],
       protocol_guard: [],
     }
@@ -69,6 +68,8 @@ const interactionPairs = [
   ["connectScmRequestQuery", "connectScmRequestResponse"],
 ] as const
 
+const standaloneInteractionResponses = ["sendMessageReplyResponse"] as const
+
 const agentClientMessages = [
   "runRequest",
   "execClientMessage",
@@ -78,6 +79,7 @@ const agentClientMessages = [
   "interactionResponse",
   "clientHeartbeat",
   "prewarmRequest",
+  "llmGatewayCredentialRefreshResponse",
 ] as const
 
 const agentServerMessages = [
@@ -87,6 +89,7 @@ const agentServerMessages = [
   "kvServerMessage",
   "execServerControlMessage",
   "interactionQuery",
+  "llmGatewayCredentialRefreshRequest",
 ] as const
 
 const interactionUpdates = [
@@ -107,13 +110,17 @@ const interactionUpdates = [
   "toolCallDelta",
   "stepStarted",
   "stepCompleted",
-  "promptSuggestion",
   "postRequestPrompt",
   "activeBranchChange",
   "feedbackRequest",
   "responseComparison",
   "contextInjectionState",
   "routedModel",
+  "grokBotNudge",
+  "toolRequestsListed",
+  "thinkingNote",
+  "voiceCallUtterance",
+  "modelCallCompleted",
 ] as const
 
 const conversationActions = [
@@ -165,17 +172,10 @@ const execPairs = [
   ["mcpAllowlistPrecheckArgs", "mcpAllowlistPrecheckResult"],
   ["webFetchAllowlistPrecheckArgs", "webFetchAllowlistPrecheckResult"],
   ["gitDiffRequest", "gitDiffResponse"],
-  ["piReadArgs", "piReadResult"],
-  ["piBashArgs", "piBashResult"],
-  ["piEditArgs", "piEditResult"],
-  ["piWriteArgs", "piWriteResult"],
-  ["piGrepArgs", "piGrepResult"],
-  ["piFindArgs", "piFindResult"],
-  ["piLsArgs", "piLsResult"],
   ["conversationSearchArgs", "conversationSearchResult"],
   ["miniSweAgentBashArgs", "miniSweAgentBashResult"],
   ["agentStoreConflictArgs", "agentStoreConflictResult"],
-  ["adoptArgs", "adoptResult"],
+  ["computerUseEndTurnArgs", "computerUseEndTurnResult"],
 ] as const
 
 const execControl = {
@@ -319,11 +319,10 @@ export function buildCursorProtocolInventory() {
     queryCases,
     interactionPairs.map(([query]) => query)
   )
-  assertExactMembers(
-    "InteractionResponse.result",
-    responseCases,
-    interactionPairs.map(([, response]) => response)
-  )
+  assertExactMembers("InteractionResponse.result", responseCases, [
+    ...interactionPairs.map(([, response]) => response),
+    ...standaloneInteractionResponses,
+  ])
 
   const execServerCases = oneofCases(ExecServerMessageSchema, "message")
   const execClientCases = oneofCases(ExecClientMessageSchema, "message")

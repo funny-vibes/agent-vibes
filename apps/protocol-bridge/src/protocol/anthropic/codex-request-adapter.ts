@@ -23,6 +23,19 @@ function resolveParallelToolCalls(toolChoice: unknown): boolean {
     : true
 }
 
+/** Anthropic tool_choice in Responses form; `auto` is the Codex default. */
+function resolveToolChoice(
+  toolChoice: unknown
+): CodexExecutionRequest["toolChoice"] {
+  if (!toolChoice || typeof toolChoice !== "object") return undefined
+  const { type, name } = toolChoice as { type?: unknown; name?: unknown }
+  if (type === "any") return "required"
+  if (type === "none") return "none"
+  if (type === "tool" && typeof name === "string")
+    return { type: "function", name }
+  return undefined
+}
+
 export function adaptAnthropicMessageToCodexExecutionRequest(
   dto: CreateMessageDto,
   modelName: string = dto.model,
@@ -60,6 +73,8 @@ export function adaptAnthropicMessageToCodexExecutionRequest(
     thinkingIntent: resolveThinkingIntentFromDto(dto),
     includeThinkingSummary: dto._includeThinkingSummary === true,
     serviceTier: dto.service_tier,
+    toolChoice: resolveToolChoice(dto.tool_choice),
     parallelToolCalls: resolveParallelToolCalls(dto.tool_choice),
+    textFormat: dto.output_config?.format,
   }
 }

@@ -1,6 +1,6 @@
+import { GptRequestError } from "../../llm/shared/gpt-api-contract"
 import { CodexApiError } from "../../llm/openai/codex-api-error"
-import { ChatGptWebError } from "../../llm/openai/chatgpt-web-conversation.service"
-import { ChatGptWebSessionError } from "../../llm/openai/chatgpt-web-session"
+import { CodexRealtimeServiceError } from "../../llm/openai/codex-voice-call"
 /**
  * OpenAI-compatible error envelope mapper.
  *
@@ -76,13 +76,9 @@ function openAiErrorCodeFromStatus(status: number): string | null {
  * response and the SSE error writer so they stay in sync.
  */
 export function renderOpenAiError(error: unknown): OpenAiErrorRendering {
-  // The ChatGPT Web backend carries its own diagnosis — which model list it
-  // checked, that upstream ignores `tools`, that every account is cooling
-  // down. The generic taxonomy would flatten those into "request shape is
-  // invalid", so pass the original message and code straight through.
   if (
-    error instanceof ChatGptWebError ||
-    error instanceof ChatGptWebSessionError
+    error instanceof GptRequestError ||
+    error instanceof CodexRealtimeServiceError
   ) {
     return {
       status: error.statusCode,
@@ -90,7 +86,7 @@ export function renderOpenAiError(error: unknown): OpenAiErrorRendering {
         error: {
           message: error.message,
           type: openAiErrorTypeFromStatus(error.statusCode),
-          param: null,
+          param: error instanceof GptRequestError ? error.param : null,
           code: error.code,
         },
       },

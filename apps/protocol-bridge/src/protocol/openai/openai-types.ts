@@ -1,3 +1,7 @@
+import type {
+  GptProvider,
+  GptHistoryPolicy,
+} from "../../llm/shared/gpt-api-contract"
 /**
  * OpenAI Chat Completions / Completions wire types.
  *
@@ -63,6 +67,8 @@ export interface OpenAiStreamOptions {
 }
 
 export interface OpenAiChatCompletionRequest {
+  provider?: GptProvider
+  history_policy?: GptHistoryPolicy
   model: string
   messages: OpenAiChatMessage[]
   tools?: OpenAiFunctionTool[]
@@ -202,6 +208,8 @@ export type OpenAiResponseToolChoice =
   | { type: "function"; name: string }
 
 export interface OpenAiResponsesRequest {
+  provider?: GptProvider
+  history_policy?: GptHistoryPolicy
   model: string
   input: string | OpenAiResponseInputItem[]
   instructions?: string

@@ -305,6 +305,50 @@ export function registerCommands(
 
   context.subscriptions.push(
     vscode.commands.registerCommand(
+      CMD.DISABLE_CURSOR_BRIDGE_ENDPOINT_PATCH,
+      async () => {
+        const result = cursorPatch.disableBridgeEndpointPatch()
+        if (!result.success) {
+          const detail = result.errors.join("; ") || t("checksums.unknownError")
+          void vscode.window.showErrorMessage(
+            tFmt("patches.bridgeEndpointFailed", { detail })
+          )
+          return
+        }
+
+        await vscode.workspace
+          .getConfiguration("agentVibes")
+          .update("trafficMode", "manual", vscode.ConfigurationTarget.Global)
+
+        cursorPatchManager.clearBridgeEndpointPatchRecord()
+
+        let message = t("patches.bridgeEndpointDisabled")
+        if (result.checksumUpdated > 0) {
+          message +=
+            " " +
+            tFmt("patches.checksumsAutoUpdated", {
+              count: result.checksumUpdated,
+            })
+        }
+
+        if (result.restartRequired === true || result.applied > 0) {
+          const action = await vscode.window.showInformationMessage(
+            message,
+            t("forwarding.action.quit"),
+            t("setup.action.later")
+          )
+          if (action === t("forwarding.action.quit")) {
+            await vscode.commands.executeCommand("workbench.action.quit")
+          }
+        } else {
+          void vscode.window.showInformationMessage(message)
+        }
+      }
+    )
+  )
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
       CMD.APPLY_CURSOR_IDLE_KILLER_PATCH,
       async () => {
         const result = cursorPatch.applyIdleExtensionHostKillerPatch()
@@ -315,6 +359,14 @@ export function registerCommands(
           )
           return
         }
+
+        await vscode.workspace
+          .getConfiguration("agentVibes")
+          .update(
+            "idleExtensionHostKillerEnabled",
+            true,
+            vscode.ConfigurationTarget.Global
+          )
 
         let message =
           result.applied > 0
@@ -335,6 +387,52 @@ export function registerCommands(
         )
         if (action === t("forwarding.action.quit")) {
           await vscode.commands.executeCommand("workbench.action.quit")
+        }
+      }
+    )
+  )
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand(
+      CMD.DISABLE_CURSOR_IDLE_KILLER_PATCH,
+      async () => {
+        const result = cursorPatch.disableIdleExtensionHostKillerPatch()
+        if (!result.success) {
+          const detail = result.errors.join("; ") || t("checksums.unknownError")
+          void vscode.window.showErrorMessage(
+            tFmt("patches.idleKillerFailed", { detail })
+          )
+          return
+        }
+
+        await vscode.workspace
+          .getConfiguration("agentVibes")
+          .update(
+            "idleExtensionHostKillerEnabled",
+            false,
+            vscode.ConfigurationTarget.Global
+          )
+
+        let message = t("patches.idleKillerDisabled")
+        if (result.checksumUpdated > 0) {
+          message +=
+            " " +
+            tFmt("patches.checksumsAutoUpdated", {
+              count: result.checksumUpdated,
+            })
+        }
+
+        if (result.restartRequired === true || result.applied > 0) {
+          const action = await vscode.window.showInformationMessage(
+            message,
+            t("forwarding.action.quit"),
+            t("setup.action.later")
+          )
+          if (action === t("forwarding.action.quit")) {
+            await vscode.commands.executeCommand("workbench.action.quit")
+          }
+        } else {
+          void vscode.window.showInformationMessage(message)
         }
       }
     )
@@ -615,21 +713,34 @@ export function registerCommands(
         return
       }
 
-      await vscode.workspace
-        .getConfiguration("agentVibes")
-        .update(
+      // Persist desired-off after files are restored. Reconcile may run from
+      // these updates, but the baseline is already clean so it stays a no-op
+      // and will not spam a separate "patch disabled" restart prompt.
+      const agentVibesConfig = vscode.workspace.getConfiguration("agentVibes")
+      await Promise.all([
+        agentVibesConfig.update(
+          "trafficMode",
+          "manual",
+          vscode.ConfigurationTarget.Global
+        ),
+        agentVibesConfig.update(
+          "idleExtensionHostKillerEnabled",
+          false,
+          vscode.ConfigurationTarget.Global
+        ),
+        agentVibesConfig.update(
           "agentInputDockEnabled",
           false,
           vscode.ConfigurationTarget.Global
-        )
-
-      await vscode.workspace
-        .getConfiguration("agentVibes")
-        .update(
+        ),
+        agentVibesConfig.update(
           "workspaceControlEnabled",
           false,
           vscode.ConfigurationTarget.Global
-        )
+        ),
+      ])
+
+      CursorPatchService.invalidateStatusCache()
 
       const action = await vscode.window.showInformationMessage(
         tFmt("patches.resetSummary", { count: result.restored }),
@@ -910,85 +1021,102 @@ export function registerCommands(
     })
   )
 
-  context.subscriptions.push(
-    vscode.commands.registerCommand(CMD.SYNC_KIRO_IDE, async () => {
-      try {
-        if (!bridge.isRunning) {
-          await bridge.start()
-        }
-        const https = await import("https")
-        const fs = await import("fs")
-        const caPath = config.caCertPath
-        const caData = fs.existsSync(caPath)
-          ? fs.readFileSync(caPath)
-          : undefined
-
-        const body = await new Promise<string>((resolve, reject) => {
-          const options: import("https").RequestOptions = {
-            hostname: "localhost",
-            port: config.port,
-            path: "/api/kiro/sync-local",
-            method: "POST",
-            ca: caData,
-            rejectUnauthorized: !!caData,
-            timeout: 15000,
-            headers: {
-              "Content-Type": "application/json",
-              "Content-Length": "2",
-            },
+  for (const source of ["ide", "cli"] as const) {
+    const command = source === "cli" ? CMD.SYNC_KIRO_CLI : CMD.SYNC_KIRO_IDE
+    const sourceLabel = source === "cli" ? "Kiro CLI" : "Kiro IDE"
+    context.subscriptions.push(
+      vscode.commands.registerCommand(command, async () => {
+        try {
+          if (!bridge.isRunning) {
+            await bridge.start()
           }
-          const req = https.request(options, (res) => {
-            let responseBody = ""
-            res.on("data", (chunk: Buffer) => {
-              responseBody += chunk.toString()
-            })
-            res.on("end", () => {
-              if ((res.statusCode ?? 500) >= 400) {
-                reject(
-                  new Error(
-                    `Kiro sync failed (${res.statusCode}): ${responseBody.slice(0, 200)}`
-                  )
-                )
-                return
-              }
-              resolve(responseBody)
-            })
-          })
-          req.on("error", reject)
-          req.setTimeout(15000, () => {
-            req.destroy(new Error("Kiro sync request timed out"))
-          })
-          req.write("{}")
-          req.end()
-        })
+          const https = await import("https")
+          const fs = await import("fs")
+          const caPath = config.caCertPath
+          const caData = fs.existsSync(caPath)
+            ? fs.readFileSync(caPath)
+            : undefined
 
-        const result = JSON.parse(body) as {
-          synced?: boolean
-          imported?: number
-          accountCount?: number
-          error?: string
-        }
-        if (result.error) {
-          vscode.window.showErrorMessage(`Kiro sync: ${result.error}`)
-        } else if (result.synced && result.imported) {
-          vscode.window.showInformationMessage(
-            `Kiro: synced ${result.imported} account(s) from local cache (${result.accountCount} total)`
-          )
-        } else {
-          vscode.window.showWarningMessage(
-            "Kiro: no local credentials found. Log in to Kiro IDE first, or use Builder ID OAuth from the Dashboard."
-          )
-        }
-      } catch (err) {
-        logger.error("Failed to sync Kiro IDE credentials", err)
-        vscode.window.showErrorMessage(
-          tFmt("file.openKiroFailed", {
-            message: err instanceof Error ? err.message : String(err),
+          const body = await new Promise<string>((resolve, reject) => {
+            const options: import("https").RequestOptions = {
+              hostname: "localhost",
+              port: config.port,
+              path:
+                source === "cli"
+                  ? "/api/kiro/sync-cli"
+                  : "/api/kiro/sync-local",
+              method: "POST",
+              ca: caData,
+              rejectUnauthorized: !!caData,
+              timeout: 15000,
+              headers: {
+                "Content-Type": "application/json",
+                "Content-Length": "2",
+              },
+            }
+            const req = https.request(options, (res) => {
+              let responseBody = ""
+              res.on("data", (chunk: Buffer) => {
+                responseBody += chunk.toString()
+              })
+              res.on("end", () => {
+                if ((res.statusCode ?? 500) >= 400) {
+                  reject(
+                    new Error(
+                      `Kiro sync failed (${res.statusCode}): ${responseBody.slice(0, 200)}`
+                    )
+                  )
+                  return
+                }
+                resolve(responseBody)
+              })
+            })
+            req.on("error", reject)
+            req.setTimeout(15000, () => {
+              req.destroy(new Error("Kiro sync request timed out"))
+            })
+            req.write("{}")
+            req.end()
           })
-        )
-      }
-    })
-  )
+
+          const result = JSON.parse(body) as {
+            synced: boolean
+            imported: number
+            accountCount: number
+            error?: string
+          }
+          if (result.error) {
+            vscode.window.showErrorMessage(
+              tFmt("sync.kiro.failed", {
+                source: sourceLabel,
+                message: result.error,
+              })
+            )
+          } else if (result.synced && result.imported) {
+            vscode.window.showInformationMessage(
+              tFmt("sync.kiro.success", {
+                source: sourceLabel,
+                count: result.imported,
+                total: result.accountCount,
+              })
+            )
+          } else {
+            vscode.window.showWarningMessage(
+              t(source === "cli" ? "sync.kiro.cliEmpty" : "sync.kiro.ideEmpty")
+            )
+          }
+        } catch (err) {
+          logger.error(`Failed to sync ${sourceLabel} credentials`, err)
+          vscode.window.showErrorMessage(
+            tFmt("sync.kiro.failed", {
+              source: sourceLabel,
+              message: err instanceof Error ? err.message : String(err),
+            })
+          )
+        }
+      })
+    )
+  }
 
   // ── SSL certificates ──────────────────────────────────────────────
 

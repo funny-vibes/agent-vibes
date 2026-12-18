@@ -1,15 +1,13 @@
 import { ForbiddenException, UnauthorizedException } from "@nestjs/common"
 import type { FastifyRequest } from "fastify"
-import { timingSafeEqual } from "node:crypto"
+import {
+  constantTimeSecretMatch,
+  isDirectLoopbackRequest,
+  isLoopbackAddress,
+} from "../../../shared/loopback-access.guard"
 
 export function isLoopbackControlAddress(address: string | undefined): boolean {
-  if (!address) return false
-  const normalized = address.split("%")[0]!.toLowerCase()
-  if (normalized === "::1") return true
-  if (normalized.startsWith("::ffff:")) {
-    return isLoopbackControlAddress(normalized.slice("::ffff:".length))
-  }
-  return normalized.startsWith("127.")
+  return isLoopbackAddress(address)
 }
 
 export function parseControlBearerToken(
@@ -19,25 +17,17 @@ export function parseControlBearerToken(
   return match?.[1] ?? null
 }
 
-function controlTokensMatch(actual: string, expected: string): boolean {
-  const actualBytes = Buffer.from(actual)
-  const expectedBytes = Buffer.from(expected)
-  return (
-    actualBytes.length === expectedBytes.length &&
-    timingSafeEqual(actualBytes, expectedBytes)
-  )
-}
-
 /**
  * Enforce the shared contract for every /api/agent-input control endpoint:
- * the request must originate from loopback and carry the bearer token the
- * bridge was installed with. Returns the validated control token on success.
+ * the request must originate from direct loopback and carry the bearer token
+ * the bridge was installed with. Returns the validated control token on
+ * success.
  */
 export function requireAgentInputControlAccess(
   request: FastifyRequest,
   authorization: string | undefined
 ): string {
-  if (!isLoopbackControlAddress(request.ip)) {
+  if (!isDirectLoopbackRequest(request)) {
     throw new ForbiddenException("agent input control is loopback-only")
   }
   const controlToken = parseControlBearerToken(authorization)
@@ -46,7 +36,7 @@ export function requireAgentInputControlAccess(
   if (
     !controlToken ||
     !expectedControlToken ||
-    !controlTokensMatch(controlToken, expectedControlToken)
+    !constantTimeSecretMatch(controlToken, expectedControlToken)
   ) {
     throw new UnauthorizedException("invalid agent input control token")
   }

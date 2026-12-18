@@ -93,8 +93,10 @@ export function extractCodexErrorCode(errorBody: string): string | null {
   return typeof code === "string" && code.trim() ? code.trim() : null
 }
 
+export const DEACTIVATED_WORKSPACE = "deactivated_workspace"
+
 export function isCodexDeactivatedWorkspaceError(errorBody: string): boolean {
-  return extractCodexErrorCode(errorBody) === "deactivated_workspace"
+  return extractCodexErrorCode(errorBody) === DEACTIVATED_WORKSPACE
 }
 
 export type CodexHttpErrorResponseAction =

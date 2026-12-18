@@ -1,3 +1,7 @@
+import {
+  GptRequestError,
+  type GptHistoryPolicy,
+} from "../shared/gpt-api-contract"
 import { Injectable, Logger } from "@nestjs/common"
 import * as fs from "fs/promises"
 import * as path from "path"
@@ -5,6 +9,7 @@ import { GoogleService } from "../google/google.service"
 import { CodexService } from "../openai/codex.service"
 import {
   CODEX_IMAGE_MAX_REFERENCES,
+  CODEX_IMAGE_MODEL,
   type CodexImageBackground,
 } from "../openai/codex-standalone-image"
 import { normalizeImageAspectRatio } from "./image-aspect-ratio"
@@ -22,6 +27,8 @@ export interface ImageGenerationReference {
 
 export interface ImageGenerationInput {
   prompt: string
+  provider?: ImageGenerationProvider
+  historyPolicy?: GptHistoryPolicy
   model?: string
   conversationId?: string
   outputFormat?: string
@@ -64,15 +71,29 @@ export class ImageGenerationService {
       aspectRatio: normalizeImageAspectRatio(input.aspectRatio),
     }
 
-    const errors: string[] = []
+    // An explicit provider is a routing contract, not a fallback preference.
+    if (request.provider === "codex") {
+      if (request.aspectRatio)
+        throw new Error("Codex images do not support an exact aspect ratio")
+      return this.generateWithCodex(request)
+    }
+    if (request.provider === "gemini") {
+      if (request.background === "transparent")
+        throw new Error(
+          "Transparent backgrounds require the Codex image provider"
+        )
+      return this.generateWithGemini(request)
+    }
+
+    let lastError: unknown
     for (const provider of this.resolveProviderOrder(request)) {
       try {
         return provider === "gemini"
           ? await this.generateWithGemini(request)
           : await this.generateWithCodex(request)
       } catch (error) {
+        lastError = error
         const normalized = this.toError(error)
-        errors.push(`${provider}: ${normalized.message}`)
         this.logger.warn(
           `${provider} image generation failed${
             provider === "codex" ? "; trying next provider" : ""
@@ -81,7 +102,7 @@ export class ImageGenerationService {
       }
     }
 
-    throw new Error(`Image generation failed: ${errors.join("; ")}`)
+    throw lastError
   }
 
   private resolveProviderOrder(
@@ -115,6 +136,22 @@ export class ImageGenerationService {
   private async generateWithCodex(
     input: ImageGenerationInput
   ): Promise<ImageGenerationResult> {
+    if (input.outputFormat && input.outputFormat !== "png")
+      throw new GptRequestError(
+        "Codex images return PNG; output_format must be png",
+        "output_format"
+      )
+    const model = input.model?.trim()
+    if (
+      model &&
+      model !== CODEX_IMAGE_MODEL &&
+      !this.codexService.supportsModel(model)
+    ) {
+      throw new GptRequestError(
+        `Unsupported Codex image model: ${model}`,
+        "model"
+      )
+    }
     const references = await this.collectReferenceImages(
       input,
       CODEX_IMAGE_MAX_REFERENCES
@@ -164,7 +201,15 @@ export class ImageGenerationService {
     input: ImageGenerationInput,
     limit: number
   ): Promise<ImageGenerationReference[]> {
-    const inline = (input.referenceImages || []).slice(0, limit)
+    const count =
+      (input.referenceImages?.length ?? 0) +
+      (input.referenceImagePaths?.length ?? 0)
+    if (count > limit)
+      throw new GptRequestError(
+        `This provider accepts at most ${limit} reference images`,
+        "image"
+      )
+    const inline = input.referenceImages || []
     const remaining = Math.max(0, limit - inline.length)
     const pathReferences =
       remaining > 0

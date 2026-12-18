@@ -3,6 +3,7 @@ import {
   Logger,
   OnModuleDestroy,
   OnModuleInit,
+  Optional,
 } from "@nestjs/common"
 import { ConfigService } from "@nestjs/config"
 import { AsyncLocalStorage } from "async_hooks"
@@ -20,8 +21,13 @@ import {
   requireExactDurableIdentifier,
   requireOptionalExactDurableIdentifier,
 } from "../../context/durable-identifier"
+import { PersistenceService } from "../../persistence"
 import { UsageStatsService } from "../../usage"
 import { UpstreamRequestAbortedError } from "../shared/abort-signal"
+import {
+  BackendAccountStateStore,
+  type PersistedBackendAccountState,
+} from "../shared/backend-account-state-store"
 import {
   BackendPoolEntryState,
   BackendPoolModelCooldownReason,
@@ -85,7 +91,7 @@ interface WorkerModelState {
  * A managed worker process
  */
 interface WorkerHandle {
-  process: ChildProcess
+  process: ChildProcess | null
   account: NativeAccount
   stableKey: string
   configSignature: string
@@ -189,6 +195,14 @@ function getNativeAccountConfigSignature(account: NativeAccount): string {
   ].join("|")
 }
 
+function getNativeAccountCredentialFingerprint(account: NativeAccount): string {
+  const material =
+    account.refreshToken?.trim() || account.accessToken?.trim() || ""
+  return material
+    ? crypto.createHash("sha256").update(material).digest("hex").slice(0, 16)
+    : ""
+}
+
 function generateCloudCodeSessionId(): string {
   const buf = crypto.randomBytes(8)
   const unsigned = buf.readBigUInt64BE()
@@ -278,11 +292,49 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
   /** Model to fallback to when all Claude workers are quota-exhausted (configured in antigravity-accounts.json) */
   private _quotaFallbackModel: string | null = null
   private currentAntigravityVersion: string | null = null
+  private readonly accountStateStore?: BackendAccountStateStore
 
   constructor(
     private readonly configService: ConfigService,
-    private readonly usageStats: UsageStatsService
-  ) {}
+    private readonly usageStats: UsageStatsService,
+    @Optional() persistence?: PersistenceService
+  ) {
+    if (persistence) {
+      this.accountStateStore = new BackendAccountStateStore(
+        persistence,
+        this.logger
+      )
+    }
+  }
+
+  private loadPersistedAccountStates(): Map<
+    string,
+    PersistedBackendAccountState
+  > {
+    return this.accountStateStore
+      ? this.accountStateStore.loadStates("google")
+      : new Map<string, PersistedBackendAccountState>()
+  }
+
+  private persistAccountStates(): void {
+    if (!this.accountStateStore) {
+      return
+    }
+    const now = Date.now()
+    const states: PersistedBackendAccountState[] = this.workers
+      .filter((worker) => !worker.draining && this.isWorkerDisabled(worker))
+      .map((worker) => ({
+        stateKey: worker.stableKey,
+        label: worker.account.email,
+        disabledAt: worker.disabledAt,
+        disabledReason: worker.disabledReason,
+        credentialFingerprint: getNativeAccountCredentialFingerprint(
+          worker.account
+        ),
+        updatedAt: now,
+      }))
+    this.accountStateStore.replaceStates("google", states)
+  }
 
   async onModuleInit(): Promise<void> {
     this.logger.log("Initializing native process pool...")
@@ -686,16 +738,67 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
    * Spawn a native worker process for the given account
    */
   private async spawnWorker(account: NativeAccount): Promise<void> {
-    const child = this.spawnGoWorker()
-
     const normalizedAccount = {
       ...account,
       email: account.email?.trim() || account.email,
     }
+    const stableKey = getNativeAccountStableKey(normalizedAccount)
+    const credentialFingerprint =
+      getNativeAccountCredentialFingerprint(normalizedAccount)
+    const persisted = this.loadPersistedAccountStates().get(stableKey)
+    let clearedStaleDisablement = false
+
+    if (
+      persisted &&
+      typeof persisted.disabledAt === "number" &&
+      persisted.disabledAt > 0
+    ) {
+      if (
+        persisted.credentialFingerprint &&
+        credentialFingerprint &&
+        persisted.credentialFingerprint !== credentialFingerprint
+      ) {
+        clearedStaleDisablement = true
+        this.logger.log(
+          `[Worker ${normalizedAccount.email}] credential fingerprint changed; clearing stale persisted disablement`
+        )
+      } else {
+        const disabledHandle: WorkerHandle = {
+          process: null,
+          account: normalizedAccount,
+          stableKey,
+          configSignature: getNativeAccountConfigSignature(normalizedAccount),
+          cloudCodeSessionId: generateCloudCodeSessionId(),
+          conversationSessionRegistry: new WorkerConversationSessionRegistry({
+            ttlMs: GOOGLE_WORKER_CONVERSATION_SESSION_TTL_MS,
+            maxEntries: GOOGLE_WORKER_CONVERSATION_SESSION_MAX_ENTRIES,
+          }),
+          ready: false,
+          draining: false,
+          pending: new Map(),
+          requestCount: 0,
+          activeGenerationRequests: 0,
+          cooldownUntil: 0,
+          cooldownReason: undefined,
+          modelStates: new Map(),
+          disabledAt: persisted.disabledAt,
+          disabledReason: persisted.disabledReason || "authentication failed",
+          bootstrapComplete: false,
+          stderrBuffer: "",
+        }
+        this.workers.push(disabledHandle)
+        this.logger.warn(
+          `[Worker ${normalizedAccount.email}] restored persisted disabled state (${disabledHandle.disabledReason}); skipped Go worker spawn`
+        )
+        return
+      }
+    }
+
+    const child = this.spawnGoWorker()
     const handle: WorkerHandle = {
       process: child,
       account: normalizedAccount,
-      stableKey: getNativeAccountStableKey(normalizedAccount),
+      stableKey,
       configSignature: getNativeAccountConfigSignature(normalizedAccount),
       cloudCodeSessionId: generateCloudCodeSessionId(),
       conversationSessionRegistry: new WorkerConversationSessionRegistry({
@@ -777,6 +880,9 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
     })
 
     handle.ready = true
+    if (clearedStaleDisablement) {
+      this.persistAccountStates()
+    }
     this.logger.log(`[Worker ${account.email}] initialized and ready`)
   }
 
@@ -845,7 +951,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
     handle.ready = false
     handle.conversationSessionRegistry.dispose()
     try {
-      handle.process.kill("SIGTERM")
+      handle.process?.kill("SIGTERM")
     } catch {
       // Process may already be dead
     }
@@ -880,7 +986,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
         handle.ready = true
         if (handle.readyResolve) handle.readyResolve()
         this.logger.debug(
-          `[Worker ${handle.account.email}] ready (pid: ${handle.process.pid})`
+          `[Worker ${handle.account.email}] ready (pid: ${handle.process?.pid})`
         )
         return
       }
@@ -1139,7 +1245,13 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
       handle.pending.set(id, { resolve, reject, timeout })
 
       const request: WorkerRequest = { id, method, params }
-      handle.process.stdin!.write(JSON.stringify(request) + "\n")
+      if (!handle.process?.stdin) {
+        clearTimeout(timeout)
+        handle.pending.delete(id)
+        reject(new Error(`Worker process not running: ${method}`))
+        return
+      }
+      handle.process.stdin.write(JSON.stringify(request) + "\n")
     })
   }
 
@@ -1215,7 +1327,14 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
       })
 
       const request: WorkerRequest = { id, method, params }
-      handle.process.stdin!.write(JSON.stringify(request) + "\n")
+      if (!handle.process?.stdin) {
+        clearTimeout(timeout)
+        cleanupAbort()
+        handle.pending.delete(id)
+        reject(new Error(`Worker process not running: ${method}`))
+        return
+      }
+      handle.process.stdin.write(JSON.stringify(request) + "\n")
     })
   }
 
@@ -1244,7 +1363,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
           reason,
         },
       }
-      handle.process.stdin!.write(JSON.stringify(controlRequest) + "\n")
+      handle.process?.stdin?.write(JSON.stringify(controlRequest) + "\n")
     } catch {
       // Worker may already be unavailable.
     }
@@ -1634,6 +1753,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
     worker.cooldownReason = undefined
     worker.modelStates.clear()
     this.clearWorkerPreference(worker)
+    this.persistAccountStates()
     this.logger.warn(
       `[pool-disable] [Worker ${worker.account.email}] ${reason}, removed from scheduling`
     )
@@ -2204,10 +2324,12 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
           worker.modelStates.values()
         ).some((modelState) => modelState.cooldownUntil > now)
 
-        if (!worker.ready || worker.draining) {
+        if (worker.draining) {
           state = "unavailable"
         } else if (this.isWorkerDisabled(worker)) {
           state = "disabled"
+        } else if (!worker.ready) {
+          state = "unavailable"
         } else if (worker.cooldownUntil > now) {
           state = "cooldown"
         } else if (activeModelCooldowns) {
@@ -2444,6 +2566,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
 
       const changes = added + updated + drained
       if (changes > 0) {
+        this.persistAccountStates()
         this.logger.log(
           `[Hot-reload] Antigravity reconcile: +${added} ~${updated} -${drained}, total=${this.workers.length}`
         )
@@ -2575,7 +2698,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
         draining: w.draining,
         cooldownUntil: w.cooldownUntil,
         requestCount: w.requestCount,
-        pid: w.process.pid,
+        pid: w.process?.pid,
       })),
     }
   }
@@ -2594,10 +2717,12 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
         .sort((left, right) => left.cooldownUntil - right.cooldownUntil)
 
       let state: BackendPoolEntryState
-      if (!worker.ready || worker.draining) {
+      if (worker.draining) {
         state = "unavailable"
       } else if (this.isWorkerDisabled(worker)) {
         state = "disabled"
+      } else if (!worker.ready) {
+        state = "unavailable"
       } else if (worker.cooldownUntil > now) {
         state = "cooldown"
       } else if (modelCooldowns.length > 0) {
@@ -2617,7 +2742,7 @@ export class ProcessPoolService implements OnModuleInit, OnModuleDestroy {
         proxyUrl: worker.account.proxyUrl,
         ready: worker.ready,
         requestCount: worker.requestCount,
-        pid: worker.process.pid,
+        pid: worker.process?.pid,
         modelCooldowns,
       }
     })

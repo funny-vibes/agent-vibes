@@ -5,17 +5,23 @@
  * so controllers compile without errors but produce no docs.
  */
 
-// No-op decorator factory: returns a decorator that does nothing
-const noop = () => (_target, _key, descriptor) => descriptor || _target
-const noopClass = () => (target) => target
+// No-op decorator factory that works safely on classes, methods, and properties.
+// Returning `target` for a method decorator would overwrite `descriptor` in
+// Reflect.decorate and break subsequent decorators (e.g. @UseGuards).
+const noop = () => (_target, _key, descriptor) =>
+  descriptor !== undefined
+    ? descriptor
+    : _key === undefined
+      ? _target
+      : undefined
 
 // Common Swagger decorator exports (all no-ops)
 module.exports = {
-  // Class decorators
-  ApiTags: noopClass,
-  ApiBearerAuth: noopClass,
-  ApiSecurity: noopClass,
-  ApiExcludeController: noopClass,
+  // Class or method decorators
+  ApiTags: noop,
+  ApiBearerAuth: noop,
+  ApiSecurity: noop,
+  ApiExcludeController: noop,
 
   // Method decorators
   ApiOperation: noop,

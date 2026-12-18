@@ -1,3 +1,8 @@
+import { buildCursorComputerUseArgs } from "./tools/cursor-local-result-details"
+import type { ComputerUseResult } from "../../gen/agent/v1_pb"
+import { projectCursorMcpToolResult } from "./tools/cursor-mcp-result"
+import { parseMcpSymbolicPathArguments } from "./tools/mcp-call-contract"
+import type { McpResult, ShellOomKill } from "../../gen/agent/v1_pb"
 import type { CursorProtocolSessionState } from "./session/cursor-protocol-state"
 import {
   create,
@@ -6,6 +11,7 @@ import {
   toBinary,
   toJson,
 } from "@bufbuild/protobuf"
+import { BinaryWriter, WireType } from "@bufbuild/protobuf/wire"
 import { Injectable, Logger } from "@nestjs/common"
 import * as crypto from "crypto"
 import { requireExactDurableIdentifier } from "../../context/durable-identifier"
@@ -99,7 +105,6 @@ import {
   ConversationStateStructureSchema,
   type ConversationStep,
   ConversationStepSchema,
-  ConversationSummarySchema,
   ConversationTokenDetailsSchema,
   PromptContextNodeSchema,
   PromptContextUsageTreeSchema,
@@ -249,52 +254,6 @@ import {
   PH_aiserver_v1_CodeBlockSchema,
   PH_aiserver_v1_CodeResultSchema,
   PhaseSchema,
-  // PI tools
-  PiBashExecArgsSchema,
-  PiBashToolArgsSchema,
-  PiBashToolCallSchema,
-  PiBashToolErrorSchema,
-  PiBashToolResultSchema,
-  PiBashToolSuccessSchema,
-  PiEditExecArgsSchema,
-  PiEditReplacementSchema,
-  PiEditToolArgsSchema,
-  PiEditToolCallSchema,
-  PiEditToolErrorSchema,
-  PiEditToolRejectedSchema,
-  PiEditToolResultSchema,
-  PiEditToolSuccessSchema,
-  PiFindExecArgsSchema,
-  PiFindToolArgsSchema,
-  PiFindToolCallSchema,
-  PiFindToolErrorSchema,
-  PiFindToolResultSchema,
-  PiFindToolSuccessSchema,
-  PiGrepExecArgsSchema,
-  PiGrepToolArgsSchema,
-  PiGrepToolCallSchema,
-  PiGrepToolErrorSchema,
-  PiGrepToolResultSchema,
-  PiGrepToolSuccessSchema,
-  PiLsExecArgsSchema,
-  PiLsToolArgsSchema,
-  PiLsToolCallSchema,
-  PiLsToolErrorSchema,
-  PiLsToolResultSchema,
-  PiLsToolSuccessSchema,
-  PiReadExecArgsSchema,
-  PiReadToolArgsSchema,
-  PiReadToolCallSchema,
-  PiReadToolErrorSchema,
-  PiReadToolResultSchema,
-  PiReadToolSuccessSchema,
-  PiWriteExecArgsSchema,
-  PiWriteToolArgsSchema,
-  PiWriteToolCallSchema,
-  PiWriteToolErrorSchema,
-  PiWriteToolRejectedSchema,
-  PiWriteToolResultSchema,
-  PiWriteToolSuccessSchema,
   PositionSchema,
   PostCommentActionSchema,
   PostRequestPromptUpdateSchema,
@@ -303,6 +262,7 @@ import {
   PrManagementArgsSchema,
   PrManagementErrorSchema,
   PrManagementNeedsConfirmationSchema,
+  PrManagementReadSchema,
   PrManagementRegisteredSchema,
   PrManagementRejectedSchema,
   PrManagementRequestQuerySchema,
@@ -310,7 +270,6 @@ import {
   PrManagementResultSchema,
   PrManagementSuccessSchema,
   PrManagementToolCallSchema,
-  PromptSuggestionUpdateSchema,
   ReadArgsSchema,
   ReadLintsToolArgsSchema,
   ReadLintsToolCallSchema,
@@ -476,10 +435,12 @@ import {
   TaskToolCallDeltaSchema,
   TaskToolCallSchema,
   // InteractionUpdate sub-messages
+  ModelCallCompletedUpdateSchema,
   TextDeltaUpdateSchema,
   ThinkingCompletedUpdateSchema,
   ThinkingDeltaUpdateSchema,
   ThinkingMessageSchema,
+  ThinkingNoteUpdateSchema,
   ThinkingStyle,
   TimeoutBehavior,
   // Todo & Phase
@@ -1079,6 +1040,8 @@ export type ToolResultProjectionStatus =
   import("./tools/tool-result-status").CursorToolResultStatus
 
 export interface ToolCompletionExtraData {
+  mcpNativeResult?: McpResult
+  computerUseNativeResult?: ComputerUseResult
   beforeContent?: string
   afterContent?: string
   editSuccess?: {
@@ -1095,10 +1058,13 @@ export interface ToolCompletionExtraData {
     fileSize?: bigint | number
     truncated?: boolean
     rangeApplied?: boolean
+    sha256?: string
+    sizeBytes?: bigint | number
     relatedCursorRulePaths?: string[]
     relatedCursorRules?: Array<Record<string, unknown>>
   }
   shellResult?: {
+    oomKill?: ShellOomKill
     command?: string
     workingDirectory?: string
     stdout?: string
@@ -1130,6 +1096,8 @@ export interface ToolCompletionExtraData {
     description?: string
     classifierResult?: Record<string, unknown> | CommandClassifierResult
     closeStdin?: boolean
+    smartModeClassifierAllowed?: boolean
+    desktopLeaseActorId?: string
     fileOutputThresholdBytes?: bigint | number
     timeoutMs?: number
     isReadonly?: boolean
@@ -1183,6 +1151,7 @@ export interface ToolCompletionExtraData {
     downloadPath?: string
     text?: string
     blob?: Uint8Array
+    metaJson?: string
   }
   writeShellStdinSuccess?: {
     shellId?: number
@@ -1221,6 +1190,7 @@ export interface ToolCompletionExtraData {
         discoveredPrTitle?: string
         branchName?: string
       }
+    | { case: "read"; message?: string }
   conversationSearchSuccess?: {
     hits: Array<{
       conversationId: string
@@ -1237,6 +1207,7 @@ export interface ToolCompletionExtraData {
   }
   askQuestionResult?: {
     resultCase: "success" | "async" | "rejected" | "error"
+    interactionId?: string
     answers?: Array<{
       questionId?: string
       selectedOptionIds?: string[]
@@ -1451,13 +1422,6 @@ export class CursorGrpcService {
     // ExecServerMessage 补齐
     "request_context",
     "redacted_read",
-    "pi_read",
-    "pi_bash",
-    "pi_edit",
-    "pi_write",
-    "pi_grep",
-    "pi_find",
-    "pi_ls",
   ])
   private readonly protocolInlineOnlyFamilies: ReadonlySet<ToolFamily> =
     new Set([
@@ -1810,6 +1774,55 @@ export class CursorGrpcService {
     )
   }
 
+  /**
+   * Create Thinking Note response — short side-channel note text for Cursor UI.
+   */
+  createThinkingNoteResponse(text: string): Buffer {
+    return this.wrapInteractionUpdate(
+      "thinkingNote",
+      create(ThinkingNoteUpdateSchema, { text })
+    )
+  }
+
+  /**
+   * Create ModelCallCompleted response — per-call usage when the client
+   * sets AgentRunRequest.emit_model_call_usage.
+   */
+  createModelCallCompletedResponse(input: {
+    modelCallId: string
+    inputTokens: number
+    outputTokens: number
+    cacheReadTokens?: number
+    cacheWriteTokens?: number
+    reasoningTokens?: number
+  }): Buffer {
+    const modelCallId = input.modelCallId.trim()
+    if (!modelCallId) {
+      throw new Error("modelCallCompleted requires a non-empty modelCallId")
+    }
+    return this.wrapInteractionUpdate(
+      "modelCallCompleted",
+      create(ModelCallCompletedUpdateSchema, {
+        modelCallId,
+        inputTokens: BigInt(Math.max(0, Math.floor(input.inputTokens))),
+        outputTokens: BigInt(Math.max(0, Math.floor(input.outputTokens))),
+        cacheReadTokens: BigInt(
+          Math.max(0, Math.floor(input.cacheReadTokens ?? 0))
+        ),
+        cacheWriteTokens: BigInt(
+          Math.max(0, Math.floor(input.cacheWriteTokens ?? 0))
+        ),
+        ...(input.reasoningTokens !== undefined
+          ? {
+              reasoningTokens: BigInt(
+                Math.max(0, Math.floor(input.reasoningTokens))
+              ),
+            }
+          : {}),
+      })
+    )
+  }
+
   createResponseComparisonStartedResponse(input: {
     comparisonId: string
     displayOrder: ResponseComparisonDisplayOrder
@@ -2117,7 +2130,7 @@ export class CursorGrpcService {
   createAgentTurnEndedResponse(): Buffer {
     return this.wrapInteractionUpdate(
       "turnEnded",
-      create(TurnEndedUpdateSchema, {})
+      create(TurnEndedUpdateSchema, { endedAtMs: BigInt(Date.now()) })
     )
   }
 
@@ -2157,17 +2170,6 @@ export class CursorGrpcService {
   }
 
   // ─── Prompt Suggestion / PostRequestPrompt / ActiveBranchChange ──
-
-  /**
-   * Create PromptSuggestion response
-   * Cursor IDE 用于在会话结束后显示建议的后续 prompt
-   */
-  createPromptSuggestionResponse(suggestion: string): Buffer {
-    return this.wrapInteractionUpdate(
-      "promptSuggestion",
-      create(PromptSuggestionUpdateSchema, { suggestion })
-    )
-  }
 
   /**
    * Create PostRequestPrompt response
@@ -2268,6 +2270,7 @@ export class CursorGrpcService {
       outputLocation?: unknown
       abortReason?: unknown
       localExecutionTimeMs?: unknown
+      oomKill?: ShellOomKill
     }
   ): Buffer {
     return this.wrapInteractionUpdate(
@@ -2279,6 +2282,7 @@ export class CursorGrpcService {
             code,
             aborted,
             cwd,
+            oomKill: options?.oomKill,
             outputLocation: this.normalizeOutputLocation(
               options?.outputLocation
             ),
@@ -2674,7 +2678,7 @@ export class CursorGrpcService {
     return create(InteractionUpdateSchema, {
       message: {
         case: "turnEnded" as const,
-        value: create(TurnEndedUpdateSchema, {}),
+        value: create(TurnEndedUpdateSchema, { endedAtMs: BigInt(Date.now()) }),
       },
     })
   }
@@ -2962,6 +2966,10 @@ export class CursorGrpcService {
             providerIdentifier: owner.providerIdentifier,
             serverIdentifier: owner.ideRegistryKey,
             args: this.toProtoValueMap(rawArgs),
+            symbolicPathArguments: parseMcpSymbolicPathArguments(
+              validatedInput.symbolicPathArguments ??
+                validatedInput.symbolic_path_arguments
+            ),
             toolCallId: callId,
           }),
         }),
@@ -3024,6 +3032,10 @@ export class CursorGrpcService {
           providerIdentifier: owner.providerIdentifier,
           serverIdentifier: owner.ideRegistryKey,
           args: this.toProtoValueMap(rawArgs),
+          symbolicPathArguments: parseMcpSymbolicPathArguments(
+            validatedInput.symbolicPathArguments ??
+              validatedInput.symbolic_path_arguments
+          ),
           toolCallId: callId,
         }),
         result: create(McpToolResultSchema, { result }),
@@ -4139,11 +4151,23 @@ export class CursorGrpcService {
         record.providerIdentifier ?? record.provider_identifier
       ),
       toolName: safeString(record.toolName ?? record.tool_name),
+      serverIdentifier: safeString(
+        record.serverIdentifier ?? record.server_identifier
+      ),
+      symbolicPathArguments: parseMcpSymbolicPathArguments(
+        record.symbolicPathArguments ?? record.symbolic_path_arguments
+      ),
       smartModeApprovalOnly: this.parseBooleanFlag(
         record.smartModeApprovalOnly ?? record.smart_mode_approval_only
       ),
       skipApproval: this.parseBooleanFlag(
         record.skipApproval ?? record.skip_approval
+      ),
+      argumentsRepaired: this.parseBooleanFlag(
+        record.argumentsRepaired ?? record.arguments_repaired
+      ),
+      refuseSavedSecrets: this.parseBooleanFlag(
+        record.refuseSavedSecrets ?? record.refuse_saved_secrets
       ),
     })
   }
@@ -4210,6 +4234,11 @@ export class CursorGrpcService {
       ),
       isError: this.parseBooleanFlag(record.isError ?? record.is_error),
       structuredContent,
+      systemReminders: Array.isArray(
+        record.systemReminders ?? record.system_reminders
+      )
+        ? ((record.systemReminders ?? record.system_reminders) as never)
+        : [],
     })
   }
 
@@ -4639,6 +4668,10 @@ export class CursorGrpcService {
         providerIdentifier: owner.providerIdentifier,
         serverIdentifier: owner.ideRegistryKey,
         args: this.toProtoValueMap(rawArgs),
+        symbolicPathArguments: parseMcpSymbolicPathArguments(
+          dispatchInput.symbolicPathArguments ??
+            dispatchInput.symbolic_path_arguments
+        ),
         toolCallId,
       }),
     }
@@ -4875,7 +4908,7 @@ export class CursorGrpcService {
 
   private detectToolFamily(toolName: string): ToolFamily {
     // Codex apply_patch has no Cursor ToolCall or ExecServerMessage payload.
-    // Do not turn a freeform multi-file patch into ApplyAgentDiff or PiEdit.
+    // Do not turn a freeform multi-file patch into ApplyAgentDiff.
     if (
       toolName.trim() === "apply_patch" &&
       !getCursorProtocolProjectionDecision(toolName).allowed
@@ -5592,32 +5625,6 @@ export class CursorGrpcService {
     })
   }
 
-  private normalizePiGrepCallArgs(args: Record<string, unknown>): {
-    pattern: string
-    path?: string
-    glob?: string
-    ignoreCase?: boolean
-    literal?: boolean
-    context?: number
-    limit?: number
-  } {
-    const optionalText = (value: unknown): string | undefined => {
-      const normalized = safeString(value).trim()
-      return normalized || undefined
-    }
-    const optionalBoolean = (value: unknown): boolean | undefined =>
-      value === undefined ? undefined : this.parseBooleanFlag(value)
-    return {
-      pattern: safeString(args.pattern),
-      path: preserveProtocolLocation(args.path),
-      glob: optionalText(args.glob),
-      ignoreCase: optionalBoolean(args.ignore_case ?? args.ignoreCase),
-      literal: optionalBoolean(args.literal),
-      context: this.parseOptionalNonNegativeInt(args.context),
-      limit: this.parseOptionalNonNegativeInt(args.limit),
-    }
-  }
-
   private resolveLsPath(args: Record<string, unknown>): string {
     return (
       preserveProtocolLocation(
@@ -5980,62 +5987,6 @@ export class CursorGrpcService {
     return Number.isFinite(numeric) && numeric >= 0 ? numeric : undefined
   }
 
-  private buildPiEditReplacements(args: Record<string, unknown>) {
-    const rawEdits = Array.isArray(args.edits)
-      ? args.edits
-      : [
-          {
-            oldText:
-              args.oldText ??
-              args.old_text ??
-              args.oldString ??
-              args.old_string,
-            newText:
-              args.newText ??
-              args.new_text ??
-              args.newString ??
-              args.new_string,
-          },
-        ]
-
-    return rawEdits
-      .filter(
-        (entry): entry is Record<string, unknown> =>
-          !!entry && typeof entry === "object" && !Array.isArray(entry)
-      )
-      .filter(
-        (entry) =>
-          safeString(
-            entry.oldText ??
-              entry.old_text ??
-              entry.oldString ??
-              entry.old_string
-          ).length > 0 ||
-          safeString(
-            entry.newText ??
-              entry.new_text ??
-              entry.newString ??
-              entry.new_string
-          ).length > 0
-      )
-      .map((entry) =>
-        create(PiEditReplacementSchema, {
-          oldText: safeString(
-            entry.oldText ??
-              entry.old_text ??
-              entry.oldString ??
-              entry.old_string
-          ),
-          newText: safeString(
-            entry.newText ??
-              entry.new_text ??
-              entry.newString ??
-              entry.new_string
-          ),
-        })
-      )
-  }
-
   private normalizeOptionalBigInt(value: unknown): bigint | undefined {
     if (value === null || value === undefined) return undefined
     if (typeof value === "bigint") return value >= 0n ? value : undefined
@@ -6192,6 +6143,17 @@ export class CursorGrpcService {
       closeStdin: this.parseBooleanFlag(
         shellResult?.closeStdin ?? args.closeStdin ?? args.close_stdin
       ),
+      smartModeClassifierAllowed: this.parseBooleanFlag(
+        shellResult?.smartModeClassifierAllowed ??
+          args.smartModeClassifierAllowed ??
+          args.smart_mode_classifier_allowed
+      ),
+      desktopLeaseActorId:
+        safeString(
+          shellResult?.desktopLeaseActorId ??
+            args.desktopLeaseActorId ??
+            args.desktop_lease_actor_id
+        ).trim() || undefined,
     })
   }
 
@@ -6317,6 +6279,9 @@ export class CursorGrpcService {
     offset?: number
     limit?: number
     includeLineNumbers?: boolean
+    digestOnly?: boolean
+    maxChars?: number
+    maxVideoBytes?: number
   } {
     const path = this.resolveReadPath(args)
 
@@ -6355,6 +6320,16 @@ export class CursorGrpcService {
       offset,
       limit,
       includeLineNumbers,
+      digestOnly:
+        typeof (args.digestOnly ?? args.digest_only) === "boolean"
+          ? ((args.digestOnly ?? args.digest_only) as boolean)
+          : undefined,
+      maxChars: this.parseOptionalNonNegativeInt(
+        args.maxChars ?? args.max_chars
+      ),
+      maxVideoBytes: this.parseOptionalNonNegativeInt(
+        args.maxVideoBytes ?? args.max_video_bytes
+      ),
     }
   }
 
@@ -6887,13 +6862,9 @@ export class CursorGrpcService {
    * Accepts payload variants that provide either `name` or `tool_name` and
    * derives the missing counterpart when possible.
    */
-  private resolveMcpCallFields(args: Record<string, unknown>): {
-    name: string
-    toolName: string
-    providerIdentifier: string
-    serverIdentifier: string
-    rawArgs: Record<string, unknown>
-  } {
+  private resolveMcpCallFields(
+    args: Record<string, unknown>
+  ): ReturnType<typeof resolveMcpCallFieldsFromContract> {
     try {
       return resolveMcpCallFieldsFromContract(args)
     } catch (error) {
@@ -6949,6 +6920,10 @@ export class CursorGrpcService {
   ) {
     // 根据 toolName 选择正确的 oneof case 和 args 构建
     const messageOneOf = this.buildExecMessageOneOf(toolName, args, toolCallId)
+    const rawArgs = args as Record<string, unknown>
+    const recordAgentView = rawArgs.recordAgentView ?? rawArgs.record_agent_view
+    const refuseUnreadChanges =
+      rawArgs.refuseUnreadChanges ?? rawArgs.refuse_unread_changes
 
     return create(AgentServerMessageSchema, {
       message: {
@@ -6958,6 +6933,10 @@ export class CursorGrpcService {
           execId,
           spanContext: this.buildSpanContext(),
           acceptHookAdditionalContexts: true,
+          ...(typeof recordAgentView === "boolean" ? { recordAgentView } : {}),
+          ...(typeof refuseUnreadChanges === "boolean"
+            ? { refuseUnreadChanges }
+            : {}),
           message: messageOneOf,
         }),
       },
@@ -7009,17 +6988,30 @@ export class CursorGrpcService {
             toolCallId,
             offset: normalizedReadArgs.offset,
             limit: normalizedReadArgs.limit,
+            digestOnly: normalizedReadArgs.digestOnly,
+            maxChars: normalizedReadArgs.maxChars,
+            maxVideoBytes: normalizedReadArgs.maxVideoBytes,
           }),
         }
       }
       case "edit": {
-        const a = args as EditFileArgs
+        const a = args as EditFileArgs & Record<string, unknown>
+        const partOfAnotherToolCall = this.parseOptionalNonNegativeInt(
+          a.partOfAnotherToolCall ?? a.part_of_another_tool_call
+        )
         return {
           case: "writeArgs" as const,
           value: create(WriteArgsSchema, {
             path: preserveProtocolLocation(a.path) ?? "",
             fileText: safeString(a.new_text || a.replace),
             toolCallId,
+            planMode: this.parseBooleanFlag(a.planMode ?? a.plan_mode),
+            confineToWorkspace: this.parseBooleanFlag(
+              a.confineToWorkspace ?? a.confine_to_workspace
+            ),
+            ...(partOfAnotherToolCall !== undefined
+              ? { partOfAnotherToolCall }
+              : {}),
           }),
         }
       }
@@ -7112,107 +7104,22 @@ export class CursorGrpcService {
         const resolved = this.resolveMcpCallFields(
           args as unknown as Record<string, unknown>
         )
+        const mcpArgs = args as Record<string, unknown>
         return {
           case: "mcpArgs" as const,
           value: create(McpArgsSchema, {
             name: resolved.name,
+            symbolicPathArguments: resolved.symbolicPathArguments,
             toolName: resolved.toolName,
             providerIdentifier: resolved.providerIdentifier,
             serverIdentifier: resolved.serverIdentifier,
             args: this.toProtoValueMap(resolved.rawArgs),
             toolCallId,
-          }),
-        }
-      }
-      case "pi_read": {
-        const piArgs = args as unknown as Record<string, unknown>
-        const normalized = this.normalizeReadToolArgs(piArgs)
-        return {
-          case: "piReadArgs" as const,
-          value: create(PiReadExecArgsSchema, {
-            path: normalized.path,
-            offset: normalized.offset,
-            limit: normalized.limit,
-          }),
-        }
-      }
-      case "pi_bash": {
-        const piArgs = args as unknown as Record<string, unknown>
-        return {
-          case: "piBashArgs" as const,
-          value: create(PiBashExecArgsSchema, {
-            command: safeString(piArgs.command || piArgs.cmd),
-            timeout: this.parseOptionalNonNegativeNumber(piArgs.timeout),
-          }),
-        }
-      }
-      case "pi_edit": {
-        const piArgs = args as unknown as Record<string, unknown>
-        const edits = this.buildPiEditReplacements(piArgs)
-        if (edits.length === 0) {
-          throw new Error("Invalid PI edit args: missing edits")
-        }
-        return {
-          case: "piEditArgs" as const,
-          value: create(PiEditExecArgsSchema, {
-            path:
-              preserveProtocolLocation(
-                piArgs.path ?? piArgs.filePath ?? piArgs.file_path
-              ) ?? "",
-            edits,
-          }),
-        }
-      }
-      case "pi_write": {
-        const piArgs = args as unknown as Record<string, unknown>
-        return {
-          case: "piWriteArgs" as const,
-          value: create(PiWriteExecArgsSchema, {
-            path:
-              preserveProtocolLocation(
-                piArgs.path ?? piArgs.filePath ?? piArgs.file_path
-              ) ?? "",
-            content: safeString(piArgs.content),
-          }),
-        }
-      }
-      case "pi_grep": {
-        const piArgs = args as unknown as Record<string, unknown>
-        const normalized = this.normalizePiGrepCallArgs(piArgs)
-        return {
-          case: "piGrepArgs" as const,
-          value: create(PiGrepExecArgsSchema, {
-            pattern: normalized.pattern,
-            path: normalized.path,
-            glob: normalized.glob,
-            ignoreCase: normalized.ignoreCase,
-            literal: normalized.literal,
-            context: normalized.context,
-            limit: normalized.limit,
-          }),
-        }
-      }
-      case "pi_find": {
-        const piArgs = args as unknown as Record<string, unknown>
-        return {
-          case: "piFindArgs" as const,
-          value: create(PiFindExecArgsSchema, {
-            pattern: safeString(piArgs.pattern || piArgs.query),
-            path: preserveProtocolLocation(piArgs.path),
-            limit: this.parseOptionalNonNegativeInt(
-              piArgs.limit ?? piArgs.headLimit ?? piArgs.head_limit
+            argumentsRepaired: this.parseBooleanFlag(
+              mcpArgs.argumentsRepaired ?? mcpArgs.arguments_repaired
             ),
-          }),
-        }
-      }
-      case "pi_ls": {
-        const piArgs = args as unknown as Record<string, unknown>
-        return {
-          case: "piLsArgs" as const,
-          value: create(PiLsExecArgsSchema, {
-            path: preserveProtocolLocation(piArgs.path),
-            limit: this.parseOptionalNonNegativeInt(
-              piArgs.limit ?? piArgs.headLimit ?? piArgs.head_limit
+            refuseSavedSecrets: this.parseBooleanFlag(
+              mcpArgs.refuseSavedSecrets ?? mcpArgs.refuse_saved_secrets
             ),
           }),
         }
@@ -7264,16 +7171,12 @@ export class CursorGrpcService {
         }
       }
       case "computer_use": {
-        const a = args as ComputerUseArgs
-        const actions = Array.isArray(a.actions)
-          ? (a.actions as Record<string, unknown>[])
-          : []
         return {
           case: "computerUseArgs" as const,
-          value: create(ComputerUseArgsSchema, {
-            toolCallId,
-            actions: actions,
-          }),
+          value: buildCursorComputerUseArgs(
+            args as unknown as Record<string, unknown>,
+            toolCallId
+          ),
         }
       }
       case "write_shell_stdin": {
@@ -7316,7 +7219,21 @@ export class CursorGrpcService {
       case "mcp_state_exec":
         return {
           case: "mcpStateExecArgs" as const,
-          value: create(McpStateExecArgsSchema, {}),
+          value: fromJson(McpStateExecArgsSchema, {
+            serverIdentifiers:
+              (args as any).serverIdentifiers ??
+              (args as any).server_identifiers ??
+              [],
+            kickOnly:
+              (args as any).kickOnly ?? (args as any).kick_only ?? false,
+            ...((args as any).refreshPolicy !== undefined ||
+            (args as any).refresh_policy !== undefined
+              ? {
+                  refreshPolicy:
+                    (args as any).refreshPolicy ?? (args as any).refresh_policy,
+                }
+              : {}),
+          }),
         }
       case "subagent_await": {
         const a = args as Record<string, unknown>
@@ -7352,6 +7269,9 @@ export class CursorGrpcService {
             toolCallId,
             offset: normalizedReadArgs.offset,
             limit: normalizedReadArgs.limit,
+            digestOnly: normalizedReadArgs.digestOnly,
+            maxChars: normalizedReadArgs.maxChars,
+            maxVideoBytes: normalizedReadArgs.maxVideoBytes,
           }),
         }
       }
@@ -7638,13 +7558,6 @@ export class CursorGrpcService {
       // ExecServerMessage 补齐（proto 没有专用 ToolCall case）
       request_context: "truncatedToolCall",
       redacted_read: "readToolCall",
-      pi_read: "piReadToolCall",
-      pi_bash: "piBashToolCall",
-      pi_edit: "piEditToolCall",
-      pi_write: "piWriteToolCall",
-      pi_grep: "piGrepToolCall",
-      pi_find: "piFindToolCall",
-      pi_ls: "piLsToolCall",
       search_conversations: "searchConversationsToolCall",
       create_goal: "createGoalToolCall",
       update_goal: "updateGoalToolCall",
@@ -7905,41 +7818,6 @@ export class CursorGrpcService {
           case: "sendToUserToolCall",
           value: create(SendToUserToolCallSchema, {}),
         }
-      case "piReadToolCall":
-        return {
-          case: "piReadToolCall",
-          value: create(PiReadToolCallSchema, {}),
-        }
-      case "piBashToolCall":
-        return {
-          case: "piBashToolCall",
-          value: create(PiBashToolCallSchema, {}),
-        }
-      case "piEditToolCall":
-        return {
-          case: "piEditToolCall",
-          value: create(PiEditToolCallSchema, {}),
-        }
-      case "piWriteToolCall":
-        return {
-          case: "piWriteToolCall",
-          value: create(PiWriteToolCallSchema, {}),
-        }
-      case "piGrepToolCall":
-        return {
-          case: "piGrepToolCall",
-          value: create(PiGrepToolCallSchema, {}),
-        }
-      case "piFindToolCall":
-        return {
-          case: "piFindToolCall",
-          value: create(PiFindToolCallSchema, {}),
-        }
-      case "piLsToolCall":
-        return {
-          case: "piLsToolCall",
-          value: create(PiLsToolCallSchema, {}),
-        }
       case "searchConversationsToolCall":
         return {
           case: "searchConversationsToolCall",
@@ -8038,102 +7916,6 @@ export class CursorGrpcService {
           }),
         }
       }
-      case "pi_read": {
-        const normalized = this.normalizeReadToolArgs(args)
-        return {
-          case: "piReadToolCall" as const,
-          value: create(PiReadToolCallSchema, {
-            args: create(PiReadToolArgsSchema, {
-              path: normalized.path,
-              offset: normalized.offset,
-              limit: normalized.limit,
-            }),
-          }),
-        }
-      }
-      case "pi_bash":
-        return {
-          case: "piBashToolCall" as const,
-          value: create(PiBashToolCallSchema, {
-            args: create(PiBashToolArgsSchema, {
-              command: safeString(args.command || args.cmd),
-              timeout: this.parseOptionalNonNegativeNumber(args.timeout),
-            }),
-          }),
-        }
-      case "pi_edit": {
-        const edits = this.buildPiEditReplacements(args)
-        if (edits.length === 0) {
-          throw new Error("Invalid PI edit args: missing edits")
-        }
-        return {
-          case: "piEditToolCall" as const,
-          value: create(PiEditToolCallSchema, {
-            args: create(PiEditToolArgsSchema, {
-              path:
-                preserveProtocolLocation(
-                  args.path ?? args.filePath ?? args.file_path
-                ) ?? "",
-              edits,
-            }),
-          }),
-        }
-      }
-      case "pi_write":
-        return {
-          case: "piWriteToolCall" as const,
-          value: create(PiWriteToolCallSchema, {
-            args: create(PiWriteToolArgsSchema, {
-              path:
-                preserveProtocolLocation(
-                  args.path ?? args.filePath ?? args.file_path
-                ) ?? "",
-              content: safeString(args.content),
-            }),
-          }),
-        }
-      case "pi_grep": {
-        const normalized = this.normalizePiGrepCallArgs(args)
-        return {
-          case: "piGrepToolCall" as const,
-          value: create(PiGrepToolCallSchema, {
-            args: create(PiGrepToolArgsSchema, {
-              pattern: normalized.pattern,
-              path: normalized.path,
-              glob: normalized.glob,
-              ignoreCase: normalized.ignoreCase,
-              literal: normalized.literal,
-              context: normalized.context,
-              limit: normalized.limit,
-            }),
-          }),
-        }
-      }
-      case "pi_find":
-        return {
-          case: "piFindToolCall" as const,
-          value: create(PiFindToolCallSchema, {
-            args: create(PiFindToolArgsSchema, {
-              pattern: safeString(args.pattern || args.query),
-              path: preserveProtocolLocation(args.path),
-              limit: this.parseOptionalNonNegativeInt(
-                args.limit ?? args.headLimit ?? args.head_limit
-              ),
-            }),
-          }),
-        }
-      case "pi_ls":
-        return {
-          case: "piLsToolCall" as const,
-          value: create(PiLsToolCallSchema, {
-            args: create(PiLsToolArgsSchema, {
-              path: preserveProtocolLocation(args.path),
-              limit: this.parseOptionalNonNegativeInt(
-                args.limit ?? args.headLimit ?? args.head_limit
-              ),
-            }),
-          }),
-        }
       case "search_conversations":
         return {
           case: "searchConversationsToolCall" as const,
@@ -8303,6 +8085,7 @@ export class CursorGrpcService {
           value: create(McpToolCallSchema, {
             args: create(McpArgsSchema, {
               name: resolved.name,
+              symbolicPathArguments: resolved.symbolicPathArguments,
               toolName: resolved.toolName,
               providerIdentifier: resolved.providerIdentifier,
               serverIdentifier: resolved.serverIdentifier,
@@ -8666,14 +8449,10 @@ export class CursorGrpcService {
         }
       }
       case "computer_use": {
-        const actions = Array.isArray(args.actions) ? args.actions : []
         return {
           case: "computerUseToolCall" as const,
           value: create(ComputerUseToolCallSchema, {
-            args: create(ComputerUseArgsSchema, {
-              toolCallId: callId,
-              actions: actions,
-            }),
+            args: buildCursorComputerUseArgs(args, callId),
           }),
         }
       }
@@ -9094,6 +8873,7 @@ export class CursorGrpcService {
               shellResult?.abortReason
             ),
             aborted: shellResult?.aborted ?? status === "aborted",
+            oomKill: shellResult?.oomKill,
             localExecutionTimeMs: this.parseOptionalNonNegativeInt(
               shellResult?.localExecutionTimeMs
             ),
@@ -9322,230 +9102,6 @@ export class CursorGrpcService {
           result: create(UpdateGoalResultSchema, {
             result: updateGoalResult,
           }),
-        }),
-      }
-    }
-
-    if (family === "pi_read") {
-      const normalized = this.normalizeReadToolArgs(args)
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiReadToolSuccessSchema, { output: result }),
-            }
-          : {
-              case: "error" as const,
-              value: create(PiReadToolErrorSchema, {
-                error: statusMessage || result || "PI read failed",
-              }),
-            }
-      return {
-        case: "piReadToolCall" as const,
-        value: create(PiReadToolCallSchema, {
-          args: create(PiReadToolArgsSchema, {
-            path: normalized.path,
-            offset: normalized.offset,
-            limit: normalized.limit,
-          }),
-          result: create(PiReadToolResultSchema, { result: piResult }),
-        }),
-      }
-    }
-
-    if (family === "pi_bash") {
-      const fullOutputPath = preserveProtocolLocation(
-        extraData?.shellResult?.outputLocation?.filePath
-      )
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiBashToolSuccessSchema, {
-                output: result,
-                fullOutputPath,
-              }),
-            }
-          : {
-              case: "error" as const,
-              value: create(PiBashToolErrorSchema, {
-                error: statusMessage || result || "PI bash failed",
-                fullOutputPath,
-              }),
-            }
-      return {
-        case: "piBashToolCall" as const,
-        value: create(PiBashToolCallSchema, {
-          args: create(PiBashToolArgsSchema, {
-            command: safeString(args.command || args.cmd),
-            timeout: this.parseOptionalNonNegativeNumber(args.timeout),
-          }),
-          result: create(PiBashToolResultSchema, { result: piResult }),
-        }),
-      }
-    }
-
-    if (family === "pi_edit") {
-      const edits = this.buildPiEditReplacements(args)
-      if (edits.length === 0) {
-        throw new Error("Invalid PI edit args: missing edits")
-      }
-      const editDiff = extraData?.editSuccess?.diffString || ""
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiEditToolSuccessSchema, {
-                output: result,
-                diff: editDiff,
-                patch: editDiff,
-              }),
-            }
-          : status === "rejected"
-            ? {
-                case: "rejected" as const,
-                value: create(PiEditToolRejectedSchema, {
-                  reason: statusMessage || result || "PI edit rejected",
-                }),
-              }
-            : {
-                case: "error" as const,
-                value: create(PiEditToolErrorSchema, {
-                  error: statusMessage || result || "PI edit failed",
-                }),
-              }
-      return {
-        case: "piEditToolCall" as const,
-        value: create(PiEditToolCallSchema, {
-          args: create(PiEditToolArgsSchema, {
-            path:
-              preserveProtocolLocation(
-                args.path ?? args.filePath ?? args.file_path
-              ) ?? "",
-            edits,
-          }),
-          result: create(PiEditToolResultSchema, { result: piResult }),
-        }),
-      }
-    }
-
-    if (family === "pi_write") {
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiWriteToolSuccessSchema, { output: result }),
-            }
-          : status === "rejected"
-            ? {
-                case: "rejected" as const,
-                value: create(PiWriteToolRejectedSchema, {
-                  reason: statusMessage || result || "PI write rejected",
-                }),
-              }
-            : {
-                case: "error" as const,
-                value: create(PiWriteToolErrorSchema, {
-                  error: statusMessage || result || "PI write failed",
-                }),
-              }
-      return {
-        case: "piWriteToolCall" as const,
-        value: create(PiWriteToolCallSchema, {
-          args: create(PiWriteToolArgsSchema, {
-            path:
-              preserveProtocolLocation(
-                args.path ?? args.filePath ?? args.file_path
-              ) ?? "",
-            content: safeString(args.content),
-          }),
-          result: create(PiWriteToolResultSchema, { result: piResult }),
-        }),
-      }
-    }
-
-    if (family === "pi_grep") {
-      const normalized = this.normalizePiGrepCallArgs(args)
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiGrepToolSuccessSchema, { output: result }),
-            }
-          : {
-              case: "error" as const,
-              value: create(PiGrepToolErrorSchema, {
-                error: statusMessage || result || "PI grep failed",
-              }),
-            }
-      return {
-        case: "piGrepToolCall" as const,
-        value: create(PiGrepToolCallSchema, {
-          args: create(PiGrepToolArgsSchema, {
-            pattern: normalized.pattern,
-            path: normalized.path,
-            glob: normalized.glob,
-            ignoreCase: normalized.ignoreCase,
-            literal: normalized.literal,
-            context: normalized.context,
-            limit: normalized.limit,
-          }),
-          result: create(PiGrepToolResultSchema, { result: piResult }),
-        }),
-      }
-    }
-
-    if (family === "pi_find") {
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiFindToolSuccessSchema, { output: result }),
-            }
-          : {
-              case: "error" as const,
-              value: create(PiFindToolErrorSchema, {
-                error: statusMessage || result || "PI find failed",
-              }),
-            }
-      return {
-        case: "piFindToolCall" as const,
-        value: create(PiFindToolCallSchema, {
-          args: create(PiFindToolArgsSchema, {
-            pattern: safeString(args.pattern || args.query),
-            path: preserveProtocolLocation(args.path),
-            limit: this.parseOptionalNonNegativeInt(
-              args.limit ?? args.headLimit ?? args.head_limit
-            ),
-          }),
-          result: create(PiFindToolResultSchema, { result: piResult }),
-        }),
-      }
-    }
-
-    if (family === "pi_ls") {
-      const piResult =
-        status === "success"
-          ? {
-              case: "success" as const,
-              value: create(PiLsToolSuccessSchema, { output: result }),
-            }
-          : {
-              case: "error" as const,
-              value: create(PiLsToolErrorSchema, {
-                error: statusMessage || result || "PI ls failed",
-              }),
-            }
-      return {
-        case: "piLsToolCall" as const,
-        value: create(PiLsToolCallSchema, {
-          args: create(PiLsToolArgsSchema, {
-            path: preserveProtocolLocation(args.path),
-            limit: this.parseOptionalNonNegativeInt(
-              args.limit ?? args.headLimit ?? args.head_limit
-            ),
-          }),
-          result: create(PiLsToolResultSchema, { result: piResult }),
         }),
       }
     }
@@ -10264,7 +9820,10 @@ export class CursorGrpcService {
       } else if (projectedCase === "async") {
         askQuestionResultOneOf = {
           case: "async" as const,
-          value: create(AskQuestionAsyncSchema, {}),
+          value: create(AskQuestionAsyncSchema, {
+            interactionId:
+              extraData?.askQuestionResult?.interactionId ?? callId,
+          }),
         }
       } else if (projectedCase === "rejected") {
         askQuestionResultOneOf = {
@@ -10298,7 +9857,10 @@ export class CursorGrpcService {
       } else if (status === "timeout") {
         askQuestionResultOneOf = {
           case: "async" as const,
-          value: create(AskQuestionAsyncSchema, {}),
+          value: create(AskQuestionAsyncSchema, {
+            interactionId:
+              extraData?.askQuestionResult?.interactionId ?? callId,
+          }),
         }
       } else {
         askQuestionResultOneOf = {
@@ -10541,13 +10103,16 @@ export class CursorGrpcService {
           args: create(McpArgsSchema, {
             name,
             args: this.toProtoValueMap(mcpArgsInput),
+            symbolicPathArguments: resolved.symbolicPathArguments,
             toolName: mcpToolName,
             providerIdentifier,
             serverIdentifier,
             toolCallId: callId,
           }),
           result: create(McpToolResultSchema, {
-            result: mcpResultOneOf,
+            result: extraData?.mcpNativeResult
+              ? projectCursorMcpToolResult(extraData.mcpNativeResult).result
+              : mcpResultOneOf,
           }),
         }),
       }
@@ -10628,6 +10193,7 @@ export class CursorGrpcService {
         readMcpResultOneOf = {
           case: "success" as const,
           value: create(ReadMcpResourceSuccessSchema, {
+            metaJson: extraData?.readMcpResourceSuccess?.metaJson,
             content: successContent,
             uri,
             name: safeString(readMcpSuccess?.name).trim() || undefined,
@@ -11158,6 +10724,14 @@ export class CursorGrpcService {
               discoveredPrNumber: captured.discoveredPrNumber || 0,
               discoveredPrTitle: captured.discoveredPrTitle || "",
               branchName: captured.branchName || "",
+            }),
+          }
+          break
+        case "read":
+          prResultOneOf = {
+            case: "read" as const,
+            value: create(PrManagementReadSchema, {
+              message: captured.message || result,
             }),
           }
           break
@@ -11718,12 +11292,11 @@ export class CursorGrpcService {
       return {
         case: "computerUseToolCall" as const,
         value: create(ComputerUseToolCallSchema, {
-          args: create(ComputerUseArgsSchema, {
-            toolCallId: callId,
-            actions: actions,
-          }),
+          args: buildCursorComputerUseArgs(args, callId),
           result: create(ComputerUseResultSchema, {
-            result: computerUseResultOneOf,
+            result:
+              extraData?.computerUseNativeResult?.result ??
+              computerUseResultOneOf,
           }),
         }),
       }
@@ -11978,10 +11551,10 @@ export class CursorGrpcService {
       ""
     ).trim()
     const summaryBytes = activeSummaryText
-      ? toBinary(
-          ConversationSummarySchema,
-          create(ConversationSummarySchema, { summary: activeSummaryText })
-        )
+      ? new BinaryWriter()
+          .tag(1, WireType.LengthDelimited)
+          .string(activeSummaryText)
+          .finish()
       : undefined
 
     // 构建 ConversationStateStructure 并正确填充字段

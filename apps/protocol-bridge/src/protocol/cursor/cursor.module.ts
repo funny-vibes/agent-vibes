@@ -62,6 +62,10 @@ import { SubagentRunStore } from "./session/subagent-run-store.service"
 import { ProjectionAttemptGate } from "./session/projection-attempt-gate.service"
 import { BackgroundCommandStore } from "./session/background-command-store.service"
 import { ConversationContextRuntimeService } from "./session/conversation-context-runtime.service"
+import {
+  CURSOR_CONNECT_STREAM_TOKEN,
+  CURSOR_SESSION_LIFECYCLE_TOKEN,
+} from "../../shared/bridge-mode"
 import { AsyncUserInteractionStore } from "./session/async-user-interaction-store.service"
 
 @Module({
@@ -138,8 +142,18 @@ import { AsyncUserInteractionStore } from "./session/async-user-interaction-stor
     CodexRolloutStore,
     CodexProjectionStore,
     InteractionQueryDeadlineSweeper,
+    {
+      provide: CURSOR_SESSION_LIFECYCLE_TOKEN,
+      useExisting: SessionLifecycleService,
+    },
+    {
+      provide: CURSOR_CONNECT_STREAM_TOKEN,
+      useExisting: CursorConnectStreamService,
+    },
   ],
   exports: [
+    CURSOR_SESSION_LIFECYCLE_TOKEN,
+    CURSOR_CONNECT_STREAM_TOKEN,
     CursorAuthService,
     CursorConnectStreamService,
     SessionLifecycleService,

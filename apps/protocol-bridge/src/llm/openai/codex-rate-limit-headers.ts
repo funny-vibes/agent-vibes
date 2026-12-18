@@ -60,3 +60,49 @@ export function formatCodexRateLimitWindow(
 
   return `${label}=${left}% left (window=${windowMinutes}, resetAt=${resetAt})`
 }
+
+/**
+ * Codex emits these quota updates on both WebSocket and SSE response streams.
+ * Schema: openai/codex, codex-rs/codex-api/src/rate_limits.rs.
+ * Only the default Codex bucket belongs to an active text-model snapshot;
+ * never attribute unrelated metered buckets or credit balances to that model.
+ */
+export function parseCodexRateLimitEvent(
+  payload: Record<string, unknown>
+): CodexRateLimitHeaderWindows | null {
+  if (payload.type !== "codex.rate_limits") return null
+  const limit = payload.metered_limit_name ?? payload.limit_name
+  if (limit !== undefined && limit !== null && limit !== "codex") return null
+  const limits = payload.rate_limits
+  if (!limits || typeof limits !== "object" || Array.isArray(limits))
+    return null
+  const parseWindow = (value: unknown): CodexRateLimitWindow | null => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null
+    const window = value as Record<string, unknown>
+    const used = window.used_percent
+    if (typeof used !== "number" || !Number.isFinite(used) || used < 0)
+      return null
+    const minutes = window.window_minutes
+    const reset = window.reset_at
+    return {
+      usedPercent: used,
+      windowMinutes:
+        typeof minutes === "number" &&
+        Number.isSafeInteger(minutes) &&
+        minutes > 0
+          ? minutes
+          : null,
+      resetsAt:
+        typeof reset === "number" &&
+        Number.isSafeInteger(reset) &&
+        reset > 0 &&
+        reset <= 8.64e12
+          ? reset
+          : null,
+    }
+  }
+  const details = limits as Record<string, unknown>
+  const primary = parseWindow(details.primary)
+  const secondary = parseWindow(details.secondary)
+  return primary || secondary ? { primary, secondary } : null
+}

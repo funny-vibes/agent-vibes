@@ -596,6 +596,14 @@ export class SessionStreamService {
 
   // ── interaction queries ───────────────────────────────────────
 
+  observeNextInteractionQueryId(conversationId: string, nextId: number): void {
+    const stream = this.streamRecords.get(conversationId)
+    if (!stream) throw new Error(`Session stream not found: ${conversationId}`)
+    // Cursor keeps its allocator across stream attachments. Never reuse an
+    // id the client has already observed, or move our live allocator back.
+    stream.interactionQueryId = Math.max(stream.interactionQueryId, nextId - 1)
+  }
+
   registerInteractionQuery(
     conversationId: string,
     queryType: string,

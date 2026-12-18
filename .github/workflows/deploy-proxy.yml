@@ -104,9 +104,27 @@ jobs:
             `${JSON.stringify(pkg, null, 2)}\n`
           )
 
-          fs.cpSync(path.join(sourceDir, "dist"), path.join(bundleDir, "dist"), {
+          const distRoot = path.join(sourceDir, "dist")
+          const excludedDistPrefixes = [
+            path.join(distRoot, "gen"),
+            path.join(distRoot, "protocol", "cursor"),
+            path.join(distRoot, "context.controller."),
+            path.join(distRoot, "protocol", "mcp", "mcp-cursor-tools.provider."),
+            path.join(distRoot, "protocol", "mcp", "mcp-relay.agent."),
+          ]
+          fs.cpSync(distRoot, path.join(bundleDir, "dist"), {
             recursive: true,
+            filter: (source) =>
+              !excludedDistPrefixes.some((prefix) =>
+                prefix.endsWith(".")
+                  ? source.startsWith(prefix)
+                  : source === prefix ||
+                    source.startsWith(`${prefix}${path.sep}`)
+              ),
           })
+          console.log(
+            "Prepared gateway dist bundle (excluded dist/gen, dist/protocol/cursor, and Cursor-only helpers)"
+          )
 
           // Keep the dependency tree installed from the repository lockfile.
           // Workspace links point outside this standalone deployment bundle.
@@ -139,15 +157,6 @@ jobs:
           } else {
             fs.mkdirSync(path.join(bundleDir, "data"), { recursive: true })
           }
-          fs.cpSync(
-            path.join(sourceDir, "python"),
-            path.join(bundleDir, "python"),
-            { recursive: true },
-          )
-          fs.copyFileSync(
-            path.join(sourceDir, "requirements-chatgpt-web.txt"),
-            path.join(bundleDir, "requirements-chatgpt-web.txt"),
-          )
           const envExample = [
             ".env.production.example",
             ".env.example",
@@ -169,7 +178,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          source: ".deploy-bundle/dist/,.deploy-bundle/package.json,.deploy-bundle/node_modules/,.deploy-bundle/.env.production.example,.deploy-bundle/data/,.deploy-bundle/python/,.deploy-bundle/requirements-chatgpt-web.txt"
+          source: ".deploy-bundle/dist/,.deploy-bundle/package.json,.deploy-bundle/node_modules/,.deploy-bundle/.env.production.example,.deploy-bundle/data/"
           target: "/opt/protocol-bridge"
           strip_components: 1
 
@@ -211,8 +220,14 @@ jobs:
               fi
             }
             ensure_env_var AGENT_VIBES_DATA_DIR /opt/protocol-bridge
+            ensure_env_var BRIDGE_MODE gateway
             ensure_env_default NODE_ENV production
-            ensure_env_default CHATGPT_WEB_VOICE_PYTHON /opt/protocol-bridge/.venv-chatgpt-web/bin/python
+            # Remove stale Cursor-only artifacts left over from prior full deployments
+            rm -rf /opt/protocol-bridge/dist/gen \
+              /opt/protocol-bridge/dist/protocol/cursor \
+              /opt/protocol-bridge/dist/context.controller.* \
+              /opt/protocol-bridge/dist/protocol/mcp/mcp-cursor-tools.provider.* \
+              /opt/protocol-bridge/dist/protocol/mcp/mcp-relay.agent.*
             if ! grep -q '^PROXY_API_KEY=.' .env 2>/dev/null; then
               echo "PROXY_API_KEY is required in PROXY_ENV_PRODUCTION"
               exit 1
@@ -221,16 +236,6 @@ jobs:
             if ! node --version 2>/dev/null | grep -q '^v24'; then
               curl -fsSL https://deb.nodesource.com/setup_24.x | bash -
               apt-get install -y nodejs
-            fi
-            # Browser-profile transport used when native fetch is rejected or
-            # an account has a dedicated proxy.
-            if [ ! -x /opt/protocol-bridge/.venv-chatgpt-web/bin/python ]; then
-              apt-get update
-              apt-get install -y --no-install-recommends python3 python3-venv
-              python3 -m venv /opt/protocol-bridge/.venv-chatgpt-web
-            fi
-            if ! /opt/protocol-bridge/.venv-chatgpt-web/bin/python -c 'import curl_cffi' 2>/dev/null; then
-              /opt/protocol-bridge/.venv-chatgpt-web/bin/pip install --disable-pip-version-check -r requirements-chatgpt-web.txt
             fi
             # node_modules are bundled from CI (monorepo workspace deps cannot install on server)
             rm -f package-lock.json

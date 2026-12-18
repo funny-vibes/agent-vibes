@@ -120,6 +120,14 @@ export class ConfigManager {
     )
   }
 
+  get idleExtensionHostKillerEnabled(): boolean {
+    return (
+      vscode.workspace
+        .getConfiguration("agentVibes")
+        .get<boolean>("idleExtensionHostKillerEnabled") ?? true
+    )
+  }
+
   get agentInputDockEnabled(): boolean {
     return (
       vscode.workspace
@@ -182,31 +190,6 @@ export class ConfigManager {
         .get<string>("mcp.apiKey") ?? ""
     ).trim()
   }
-
-  /**
-   * ChatGPT connector whose tools a Cursor turn is offered.
-   *
-   * Only needed for `web-gpt/<model>`: that route runs the turn on ChatGPT
-   * Web, and a connector is the only channel the web model will call tools
-   * through.
-   */
-  get chatGptWebConnectorId(): string {
-    return (
-      vscode.workspace
-        .getConfiguration("agentVibes")
-        .get<string>("chatGptWeb.connectorId") ?? ""
-    ).trim()
-  }
-
-  /**
-   * Whether the ChatGPT window should be on screen.
-   *
-   * Off by default — the turn runs in a real browser because Cloudflare turns
-   * headless away, not because anyone needs to watch it. Turn this on to sign
-   * in the first time.
-   */
-
-  /** Chrome profile the ChatGPT tab runs in; empty means the default path. */
 
   get antigravitySystemPrompt(): boolean {
     return (

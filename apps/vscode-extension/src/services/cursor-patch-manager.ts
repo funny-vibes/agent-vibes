@@ -72,13 +72,24 @@ export class CursorPatchManagerService {
       ? "No original baseline has been captured yet. Apply a Cursor repair through Agent Vibes first."
       : hasUnmanagedAppliedPatches
         ? "Some active checksum changes were applied before Agent Vibes captured the original baseline, so one-click reset is currently unsafe."
-        : `Restore ${managedFileCount} managed Cursor file(s) to the captured original baseline, then re-apply the repairs you still want.`
+        : `Restore ${managedFileCount} managed Cursor file(s) to the captured original baseline and turn off automatic re-apply. Re-enable individual patches manually if you still want them.`
 
     return {
       canReset,
       hint,
       managedFileCount,
       hasUnmanagedAppliedPatches,
+    }
+  }
+
+  clearBridgeEndpointPatchRecord(): void {
+    const manifestPath = this.getBridgeEndpointManifestPath()
+    try {
+      if (fs.existsSync(manifestPath)) {
+        fs.unlinkSync(manifestPath)
+      }
+    } catch {
+      // Best-effort cleanup; status probes tolerate a missing manifest.
     }
   }
 
@@ -204,7 +215,26 @@ export class CursorPatchManagerService {
       }
     }
 
-    return this.baseline.resetAll()
+    const result = this.baseline.resetAll()
+    if (!result.success) {
+      return result
+    }
+
+    this.clearBridgeEndpointPatchRecord()
+    const clearCa = CursorPatchService.clearNodeCaTrust()
+    if (!clearCa.success) {
+      return {
+        success: false,
+        restored: result.restored,
+        errors: [
+          ...result.errors,
+          `Failed to clear Cursor CA trust: ${clearCa.error || "unknown error"}`,
+        ],
+      }
+    }
+
+    CursorPatchService.invalidateStatusCache()
+    return result
   }
 
   private getBridgeEndpointManifestPath(): string {

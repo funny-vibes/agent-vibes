@@ -765,7 +765,10 @@ export function isReadTodosTranslationPatchApplied(content: string): boolean {
   return !hasUnsupportedReadTodosTranslation(content)
 }
 
-type CursorWorkbenchPatchExclusion = "trafficCapture"
+type CursorWorkbenchPatchExclusion =
+  | "trafficCapture"
+  | "bridgeEndpoint"
+  | "idleKiller"
 
 function rebuildCursorWorkbenchWithActivePatches(
   currentContent: string,
@@ -776,15 +779,18 @@ function rebuildCursorWorkbenchWithActivePatches(
     return null
   }
 
+  const keepBridge = !exclusions.has("bridgeEndpoint")
+  const keepIdle = !exclusions.has("idleKiller")
+
   let nextContent = originalContent
-  if (currentContent.includes(BRIDGE_ENDPOINT_PATCH_MARKER)) {
+  if (keepBridge && currentContent.includes(BRIDGE_ENDPOINT_PATCH_MARKER)) {
     const bridgePort = getAppliedBridgeEndpointPort(currentContent)
     if (bridgePort === null) return null
     const patched = patchBridgeEndpointContent(nextContent, bridgePort)
     if (patched === null) return null
     nextContent = patched
   }
-  if (currentContent.includes(IDLE_EXTENSION_HOST_KILLER_MARKER)) {
+  if (keepIdle && currentContent.includes(IDLE_EXTENSION_HOST_KILLER_MARKER)) {
     const patched = patchIdleExtensionHostKillerContent(nextContent)
     if (patched === null) return null
     nextContent = patched
@@ -804,19 +810,20 @@ function rebuildCursorWorkbenchWithActivePatches(
     if (patched === null) return null
     nextContent = patched
   }
-  if (currentContent.includes(PLAN_EDITOR_TAB_PATCH_MARKER)) {
+  if (keepBridge && currentContent.includes(PLAN_EDITOR_TAB_PATCH_MARKER)) {
     const patched = patchPlanEditorTabContent(nextContent)
     if (patched === null) return null
     nextContent = patched
   }
-  if (hasAnyWorkspaceChangeAgentGateMarker(currentContent)) {
+  if (keepBridge && hasAnyWorkspaceChangeAgentGateMarker(currentContent)) {
     const patched = patchWorkspaceChangeAgentGateContent(nextContent)
     if (patched === null) return null
     nextContent = patched
   }
   if (
-    currentContent.includes(READ_TODOS_BUBBLE_TRANSLATION_PATCH_MARKER) ||
-    currentContent.includes(READ_TODOS_RESULT_TRANSLATION_PATCH_MARKER)
+    keepBridge &&
+    (currentContent.includes(READ_TODOS_BUBBLE_TRANSLATION_PATCH_MARKER) ||
+      currentContent.includes(READ_TODOS_RESULT_TRANSLATION_PATCH_MARKER))
   ) {
     const patched = patchReadTodosTranslationContent(nextContent)
     if (patched === null) return null
@@ -845,6 +852,28 @@ export function rebuildCursorWorkbenchWithoutTrafficCapture(
     currentContent,
     originalContent,
     new Set(["trafficCapture"])
+  )
+}
+
+export function rebuildCursorWorkbenchWithoutBridgeEndpoint(
+  currentContent: string,
+  originalContent: string
+): string | null {
+  return rebuildCursorWorkbenchWithActivePatches(
+    currentContent,
+    originalContent,
+    new Set(["bridgeEndpoint"])
+  )
+}
+
+export function rebuildCursorWorkbenchWithoutIdleKiller(
+  currentContent: string,
+  originalContent: string
+): string | null {
+  return rebuildCursorWorkbenchWithActivePatches(
+    currentContent,
+    originalContent,
+    new Set(["idleKiller"])
   )
 }
 
@@ -972,6 +1001,8 @@ function hasCurrentBridgeEndpointCredentialsGuard(
   content: string,
   bridgeUrl: string
 ): boolean {
+  const method = locateExistingBridgeEndpointCredentialsGuard(content)
+  if (!method || !isBridgeCredentialsGetter(content, method)) return false
   const guard = getBridgeEndpointCredentialsGuardSegment(content)
   if (guard === null) {
     return false
@@ -987,26 +1018,90 @@ function hasCurrentBridgeEndpointCredentialsGuard(
 function locateBridgeEndpointCredentialsMethod(
   content: string
 ): MethodLocation | null {
-  const credentialAnchor = ".applicationUserPersistentStorage.cursorCreds"
-  let anchorIndex = content.indexOf(credentialAnchor)
-  while (anchorIndex >= 0) {
-    const method = locateSemanticMethodAt(
-      content,
-      anchorIndex,
-      (body) =>
-        body.includes("reactiveStorageService") &&
-        body.includes("applicationUserPersistentStorage.cursorCreds")
-    )
-    if (method !== null) {
-      return method
+  // The constructor also reads cursorCreds (to subscribe to backend changes).
+  // Only the actual credentials getter may be replaced.
+  const pattern =
+    /\b(?:getEffectiveCredentials|getCredentials)\s*\(\s*\)\s*\{/gu
+  let match: RegExpExecArray | null
+  while ((match = pattern.exec(content)) !== null) {
+    const bodyStart = match.index + match[0].lastIndexOf("{")
+    const close = findMatchingBrace(content, bodyStart)
+    if (close === null) continue
+    const body = content.slice(bodyStart + 1, close)
+    if (
+      body.includes(
+        "reactiveStorageService.applicationUserPersistentStorage.cursorCreds"
+      )
+    ) {
+      return { start: match.index, bodyStart, end: close + 1 }
     }
-    anchorIndex = content.indexOf(credentialAnchor, anchorIndex + 1)
   }
-
   return null
 }
 
-function canPatchBridgeEndpointCredentialsGuard(content: string): boolean {
+function isBridgeCredentialsGetter(
+  content: string,
+  method: MethodLocation
+): boolean {
+  return /^(?:getEffectiveCredentials|getCredentials)\s*\(\s*\)\s*\{$/u.test(
+    content.slice(method.start, method.bodyStart + 1)
+  )
+}
+
+/** Repair the previously replaced constructor only from its same-build baseline. */
+function restoreMisplacedCredentialsGuard(
+  content: string,
+  originalContent?: string
+): string | null {
+  if (!content.includes(BRIDGE_ENDPOINT_CREDENTIALS_GUARD_MARKER))
+    return content
+  const misplaced = locateExistingBridgeEndpointCredentialsGuard(content)
+  if (!misplaced) return null
+  if (isBridgeCredentialsGetter(content, misplaced)) return content
+  const signature = content.slice(misplaced.start, misplaced.bodyStart + 1)
+  if (!/^constructor\s*\(/u.test(signature) || !originalContent) return null
+  const originalGetter = locateBridgeEndpointCredentialsMethod(originalContent)
+  const currentGetter = locateBridgeEndpointCredentialsMethod(content)
+  if (!originalGetter || !currentGetter || misplaced.end > currentGetter.start)
+    return null
+  if (
+    content.slice(currentGetter.start, currentGetter.end) !==
+    originalContent.slice(originalGetter.start, originalGetter.end)
+  )
+    return null
+  let index = originalContent.lastIndexOf(signature, originalGetter.start)
+  while (index >= 0) {
+    const bodyStart = index + signature.length - 1
+    const close = findMatchingBrace(originalContent, bodyStart)
+    if (
+      close !== null &&
+      close < originalGetter.start &&
+      content.slice(misplaced.end, currentGetter.start) ===
+        originalContent.slice(close + 1, originalGetter.start)
+    ) {
+      const body = originalContent.slice(bodyStart + 1, close)
+      if (
+        body.includes("this.reactiveStorageService=") &&
+        body.includes("applicationUserPersistentStorage.cursorCreds")
+      )
+        return (
+          content.slice(0, misplaced.start) +
+          originalContent.slice(index, close + 1) +
+          content.slice(misplaced.end)
+        )
+    }
+    index = originalContent.lastIndexOf(signature, index - 1)
+  }
+  return null
+}
+
+function canPatchBridgeEndpointCredentialsGuard(
+  content: string,
+  originalContent?: string
+): boolean {
+  const repaired = restoreMisplacedCredentialsGuard(content, originalContent)
+  if (repaired === null) return false
+  content = repaired
   if (
     content.includes(BRIDGE_ENDPOINT_PATCH_MARKER) !==
     content.includes(BRIDGE_ENDPOINT_CREDENTIALS_GUARD_MARKER)
@@ -1023,8 +1118,12 @@ function canPatchBridgeEndpointCredentialsGuard(content: string): boolean {
 
 function patchBridgeEndpointCredentialsGuard(
   content: string,
-  bridgeUrl: string
+  bridgeUrl: string,
+  originalContent?: string
 ): string | null {
+  const repaired = restoreMisplacedCredentialsGuard(content, originalContent)
+  if (repaired === null) return null
+  content = repaired
   if (!canPatchBridgeEndpointCredentialsGuard(content)) {
     return null
   }
@@ -1056,18 +1155,23 @@ function patchBridgeEndpointCredentialsGuard(
   )
 }
 
-export function canPatchBridgeEndpointContent(content: string): boolean {
-  return canPatchBridgeEndpointCredentialsGuard(content)
+export function canPatchBridgeEndpointContent(
+  content: string,
+  originalContent?: string
+): boolean {
+  return canPatchBridgeEndpointCredentialsGuard(content, originalContent)
 }
 
 export function patchBridgeEndpointContent(
   content: string,
-  port: number
+  port: number,
+  originalContent?: string
 ): string | null {
   const bridgeUrl = getCursorBridgeEndpointUrl(port)
   const contentWithCredentialsGuard = patchBridgeEndpointCredentialsGuard(
     content,
-    bridgeUrl
+    bridgeUrl,
+    originalContent
   )
   if (contentWithCredentialsGuard === null) {
     return null
@@ -1091,7 +1195,8 @@ export function patchBridgeEndpointContent(
 
 export function getBridgeEndpointDetails(
   content: string,
-  port: number
+  port: number,
+  originalContent?: string
 ): {
   currentUrl: string | null
   applied: boolean
@@ -1105,7 +1210,10 @@ export function getBridgeEndpointDetails(
     content,
     bridgeUrl
   )
-  const canApply = canPatchBridgeEndpointCredentialsGuard(content)
+  const canApply = canPatchBridgeEndpointCredentialsGuard(
+    content,
+    originalContent
+  )
   const applied =
     summary.hasMarker &&
     credentialsGuard &&
@@ -1614,6 +1722,74 @@ function writeLaunchdNodeExtraCaCerts(caCertPath: string): {
   return { success: true, error: null }
 }
 
+function clearLaunchdNodeExtraCaCerts(): {
+  success: boolean
+  error: string | null
+} {
+  const result = childProcess.spawnSync(
+    "launchctl",
+    ["unsetenv", CURSOR_NODE_EXTRA_CA_CERTS_ENV_KEY],
+    {
+      encoding: "utf-8",
+      timeout: 10_000,
+    }
+  )
+  if (result.error) {
+    return { success: false, error: result.error.message }
+  }
+  if (result.status !== 0) {
+    return {
+      success: false,
+      error: result.stderr || `launchctl exited with status ${result.status}`,
+    }
+  }
+
+  return { success: true, error: null }
+}
+
+function clearCursorNodeCaPatch(): {
+  success: boolean
+  changed: boolean
+  error: string | null
+} {
+  const details = getCursorNodeCaPatchDetails()
+  const wasApplied = details.applied
+  const envValue = process.env[CURSOR_NODE_EXTRA_CA_CERTS_ENV_KEY] ?? null
+  // Scrub an in-process copy of our managed CA path, but never treat that alone
+  // as a patch change — Cursor already inherited env at launch, and a leftover
+  // process.env after launchd is unset must not spam "restart to apply".
+  if (details.caCertPath && envValue === details.caCertPath) {
+    delete process.env[CURSOR_NODE_EXTRA_CA_CERTS_ENV_KEY]
+  }
+
+  if (process.platform !== "darwin") {
+    return {
+      success: true,
+      changed: wasApplied,
+      error: null,
+    }
+  }
+
+  if (!wasApplied) {
+    return { success: true, changed: false, error: null }
+  }
+
+  const cleared = clearLaunchdNodeExtraCaCerts()
+  if (!cleared.success) {
+    return {
+      success: false,
+      changed: false,
+      error: cleared.error,
+    }
+  }
+
+  return {
+    success: true,
+    changed: true,
+    error: null,
+  }
+}
+
 function getCursorNodeCaPatchDetails(): CursorNodeCaPatchDetails {
   const caCertPath = getCursorBridgeCaCertPath()
   const result: CursorNodeCaPatchDetails = {
@@ -1962,6 +2138,14 @@ export class CursorPatchService {
     CursorPatchBaselineService.invalidateStatusCache()
   }
 
+  static clearNodeCaTrust(): {
+    success: boolean
+    changed: boolean
+    error: string | null
+  } {
+    return clearCursorNodeCaPatch()
+  }
+
   invalidateStatusCache(): void {
     CursorPatchService.invalidateStatusCache()
   }
@@ -2003,7 +2187,9 @@ export class CursorPatchService {
         return `${filePath}:missing`
       }
     })
-    return `bridge:${normalizeBridgePort(port)}:${signatures.join("|")}`
+    const nodeCa = getCursorNodeCaPatchDetails()
+    const nodeCaFingerprint = `${nodeCa.applied ? "1" : "0"}:${nodeCa.currentValue ?? ""}`
+    return `bridge:${normalizeBridgePort(port)}:${signatures.join("|")}:${nodeCaFingerprint}`
   }
 
   getBridgeEndpointPatchStatus(
@@ -2049,11 +2235,7 @@ export class CursorPatchService {
 
     if (filePaths.length === 0) {
       CursorPatchService.bridgeEndpointStatusCache =
-        CursorPatchService.setCachedStatus(
-          cacheKey,
-          result,
-          Number.POSITIVE_INFINITY
-        )
+        CursorPatchService.setCachedStatus(cacheKey, result)
       return result
     }
 
@@ -2064,8 +2246,12 @@ export class CursorPatchService {
     const workbenchContents = filePaths.map((path) =>
       fs.readFileSync(path, "utf-8")
     )
-    const workbenchDetails = workbenchContents.map((content) =>
-      getBridgeEndpointDetails(content, port)
+    const workbenchDetails = workbenchContents.map((content, index) =>
+      getBridgeEndpointDetails(
+        content,
+        port,
+        this.credentialsRepairBaseline(filePaths[index]!, content)
+      )
     )
     const planEditorTabTargets = workbenchContents.filter(
       (content) => locatePlanEditorOpenMethod(content) !== null
@@ -2144,11 +2330,7 @@ export class CursorPatchService {
     )
 
     CursorPatchService.bridgeEndpointStatusCache =
-      CursorPatchService.setCachedStatus(
-        cacheKey,
-        result,
-        Number.POSITIVE_INFINITY
-      )
+      CursorPatchService.setCachedStatus(cacheKey, result)
     return result
   }
 
@@ -2168,10 +2350,12 @@ export class CursorPatchService {
 
     const workbenchStatuses = filePaths.map((path) => {
       const content = fs.readFileSync(path, "utf-8")
+      const originalContent = this.credentialsRepairBaseline(path, content)
       return {
         path,
         content,
-        status: getBridgeEndpointDetails(content, port),
+        originalContent,
+        status: getBridgeEndpointDetails(content, port, originalContent),
         hasPlanEditorTabTarget: locatePlanEditorOpenMethod(content) !== null,
         planEditorTabPatchApplied: isPlanEditorTabPatchApplied(content),
         workspaceChangeAgentGatePatchSupported:
@@ -2242,7 +2426,8 @@ export class CursorPatchService {
       if (!workbenchStatus.status.applied) {
         const bridgePatchedContent = patchBridgeEndpointContent(
           nextContent,
-          port
+          port,
+          workbenchStatus.originalContent
         )
         if (bridgePatchedContent === null) {
           return {
@@ -2359,6 +2544,105 @@ export class CursorPatchService {
       `Applied patch: Cursor Bridge Endpoint (${getCursorBridgeEndpointUrl(port)})`
     )
     return this.finalizePatchApply({ applied, restartRequired })
+  }
+
+  disableBridgeEndpointPatch(): CursorPatchApplyResult {
+    this.invalidateStatusCache()
+
+    const filePaths = getCursorWorkbenchPaths()
+    if (filePaths.length === 0) {
+      return {
+        success: false,
+        applied: 0,
+        checksumApplied: false,
+        checksumUpdated: 0,
+        errors: ["Cursor workbench file not found"],
+      }
+    }
+
+    let applied = 0
+    let restartRequired = false
+    const errors: string[] = []
+
+    for (const filePath of filePaths) {
+      const currentContent = fs.readFileSync(filePath, "utf-8")
+      const hasBridgeBundle =
+        currentContent.includes(BRIDGE_ENDPOINT_PATCH_MARKER) ||
+        currentContent.includes(PLAN_EDITOR_TAB_PATCH_MARKER) ||
+        hasAnyWorkspaceChangeAgentGateMarker(currentContent) ||
+        currentContent.includes(READ_TODOS_BUBBLE_TRANSLATION_PATCH_MARKER) ||
+        currentContent.includes(READ_TODOS_RESULT_TRANSLATION_PATCH_MARKER)
+
+      if (!hasBridgeBundle) {
+        continue
+      }
+
+      const original = this.baseline.readOriginal(filePath)
+      if (!original.content) {
+        errors.push(
+          `Cannot disable Cursor direct connection without the managed baseline: ${original.error || "backup unavailable"} (${filePath})`
+        )
+        continue
+      }
+
+      const nextContent = rebuildCursorWorkbenchWithoutBridgeEndpoint(
+        currentContent,
+        original.content
+      )
+      if (nextContent === null) {
+        errors.push(
+          `Cursor direct connection could not be disabled without changing active Cursor patches (${filePath})`
+        )
+        continue
+      }
+
+      if (nextContent !== currentContent) {
+        fs.writeFileSync(filePath, nextContent, "utf-8")
+        applied += 1
+        restartRequired = true
+      }
+    }
+
+    const clearCa = clearCursorNodeCaPatch()
+    if (!clearCa.success) {
+      errors.push(
+        `Failed to clear Cursor CA trust: ${clearCa.error || "unknown error"}`
+      )
+    } else if (clearCa.changed) {
+      applied += 1
+      restartRequired = true
+    }
+
+    if (errors.length > 0 && applied === 0) {
+      return {
+        success: false,
+        applied: 0,
+        checksumApplied: false,
+        checksumUpdated: 0,
+        errors,
+        restartRequired: false,
+      }
+    }
+
+    if (applied > 0) {
+      this.logger.info("Disabled patch: Cursor Bridge Endpoint")
+    }
+
+    return this.finalizePatchApply({
+      applied,
+      errors,
+      restartRequired,
+      forceChecksum: applied > 0,
+    })
+  }
+
+  private credentialsRepairBaseline(
+    filePath: string,
+    content: string
+  ): string | undefined {
+    const method = locateExistingBridgeEndpointCredentialsGuard(content)
+    if (!method || isBridgeCredentialsGetter(content, method)) return undefined
+    return this.baseline.readOriginal(filePath).content ?? undefined
   }
 
   getAgentInputDockPatchStatus(
@@ -2806,7 +3090,12 @@ export class CursorPatchService {
   getIdleExtensionHostKillerStatus(
     options: CursorPatchStatusOptions = {}
   ): CursorSinglePatchStatus {
-    const cacheKey = "idle-killer"
+    const filePath = getCursorWorkbenchPath()
+    let cacheKey = "idle-killer:missing"
+    if (filePath && fs.existsSync(filePath)) {
+      const fileStat = fs.statSync(filePath)
+      cacheKey = `idle-killer:${fileStat.size}:${fileStat.mtimeMs}`
+    }
     const cached = CursorPatchService.getCachedStatus(
       CursorPatchService.idleKillerStatusCache,
       cacheKey,
@@ -2816,7 +3105,6 @@ export class CursorPatchService {
       return cached
     }
 
-    const filePath = getCursorWorkbenchPath()
     const result: CursorSinglePatchStatus = {
       filePath,
       fileExists: false,
@@ -2902,6 +3190,65 @@ export class CursorPatchService {
     this.baseline.ensureOriginals([filePath])
     fs.writeFileSync(filePath, nextContent, "utf-8")
     this.logger.info("Applied patch: Disable Cursor Idle Extension Host Killer")
+    return this.finalizePatchApply({ applied: 1 })
+  }
+
+  disableIdleExtensionHostKillerPatch(): CursorPatchApplyResult {
+    this.invalidateStatusCache()
+
+    const filePath = getCursorWorkbenchPath()
+    if (!filePath || !fs.existsSync(filePath)) {
+      return {
+        success: false,
+        applied: 0,
+        checksumApplied: false,
+        checksumUpdated: 0,
+        errors: ["Cursor workbench file not found"],
+      }
+    }
+
+    const currentContent = fs.readFileSync(filePath, "utf-8")
+    if (!currentContent.includes(IDLE_EXTENSION_HOST_KILLER_PATCH.marker)) {
+      return this.finalizePatchApply({ applied: 0 })
+    }
+
+    const original = this.baseline.readOriginal(filePath)
+    if (!original.content) {
+      return {
+        success: false,
+        applied: 0,
+        checksumApplied: false,
+        checksumUpdated: 0,
+        errors: [
+          `Cannot disable idle extension host killer without the managed Cursor baseline: ${original.error || "backup unavailable"}`,
+        ],
+      }
+    }
+
+    const nextContent = rebuildCursorWorkbenchWithoutIdleKiller(
+      currentContent,
+      original.content
+    )
+    if (nextContent === null) {
+      return {
+        success: false,
+        applied: 0,
+        checksumApplied: false,
+        checksumUpdated: 0,
+        errors: [
+          "Idle extension host killer could not be disabled without changing active Cursor patches",
+        ],
+      }
+    }
+
+    if (nextContent === currentContent) {
+      return this.finalizePatchApply({ applied: 0 })
+    }
+
+    fs.writeFileSync(filePath, nextContent, "utf-8")
+    this.logger.info(
+      "Disabled patch: Disable Cursor Idle Extension Host Killer"
+    )
     return this.finalizePatchApply({ applied: 1 })
   }
 

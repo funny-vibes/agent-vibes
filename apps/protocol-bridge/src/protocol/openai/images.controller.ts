@@ -1,4 +1,9 @@
 import {
+  resolveGptHistoryPolicy,
+  type GptHistoryPolicy,
+} from "../../llm/shared/gpt-api-contract"
+import { renderOpenAiError } from "./openai-error"
+import {
   Body,
   Controller,
   Get,
@@ -16,6 +21,7 @@ import {
   ImageGenerationService,
   type ImageGenerationReference,
   type ImageGenerationResult,
+  type ImageGenerationProvider,
 } from "../../llm/image-generation/image-generation.service"
 import {
   CODEX_IMAGE_MAX_REFERENCES,
@@ -26,6 +32,7 @@ import { RequiredApiKeyGuard } from "../../shared/required-api-key.guard"
 import { ImageJobStore, snapshotImageJob } from "./image-job-store"
 
 const MAX_PROMPT_LENGTH = 4_000
+const PROVIDERS = new Set(["codex", "gemini"])
 const OUTPUT_FORMATS = new Set(["png", "jpeg", "webp"])
 const REFERENCE_MIME_TYPES = new Set([
   "image/png",
@@ -46,6 +53,8 @@ function invalid(message: string, param: string): HttpException {
 
 interface ParsedImageRequest {
   prompt: string
+  provider?: ImageGenerationProvider
+  historyPolicy: GptHistoryPolicy
   model?: string
   outputFormat: string
   background?: CodexImageBackground
@@ -69,9 +78,8 @@ function wantsJob(body: unknown, prefer: string | undefined): boolean {
 }
 
 /**
- * Validate the fields `generations` and `edits` share. A size is not passed
- * on, because an exact aspect ratio moves generation off Codex; the
- * provider's default shape is used.
+ * Validate shared generation/edit fields before any queued or upstream work.
+ * These endpoints use the provider's default shape and reject exact sizes.
  */
 function parseImageRequest(body: unknown): ParsedImageRequest {
   const request =
@@ -87,11 +95,25 @@ function parseImageRequest(body: unknown): ParsedImageRequest {
     request.response_format !== "b64_json"
   )
     throw invalid("response_format must be b64_json", "response_format")
-  const outputFormat =
-    typeof request.output_format === "string" &&
-    OUTPUT_FORMATS.has(request.output_format)
-      ? request.output_format
-      : "png"
+  if (
+    request.output_format !== undefined &&
+    (typeof request.output_format !== "string" ||
+      !OUTPUT_FORMATS.has(request.output_format))
+  )
+    throw invalid("output_format must be png, jpeg or webp", "output_format")
+  const outputFormat = request.output_format ?? "png"
+  if (
+    request.model !== undefined &&
+    (typeof request.model !== "string" || !request.model.trim())
+  )
+    throw invalid("model must be a non-empty string", "model")
+  if (request.size !== undefined && request.size !== "auto")
+    throw invalid("Exact size is not supported; omit size or use auto", "size")
+  if (request.aspect_ratio !== undefined)
+    throw invalid(
+      "aspect_ratio is not supported by this endpoint",
+      "aspect_ratio"
+    )
   let background: CodexImageBackground | undefined
   if (request.background !== undefined) {
     background = normalizeCodexImageBackground(request.background)
@@ -101,8 +123,42 @@ function parseImageRequest(body: unknown): ParsedImageRequest {
         "background"
       )
   }
+  if (
+    request.provider !== undefined &&
+    (typeof request.provider !== "string" || !PROVIDERS.has(request.provider))
+  ) {
+    throw invalid("provider must be codex or gemini", "provider")
+  }
+  let historyPolicy: GptHistoryPolicy
+  try {
+    historyPolicy = resolveGptHistoryPolicy(request)
+  } catch (error) {
+    const rendered = renderOpenAiError(error)
+    throw new HttpException(rendered.body, rendered.status)
+  }
+  const expectsPng =
+    request.provider === "codex" ||
+    (request.provider === undefined &&
+      !(
+        typeof request.model === "string" &&
+        request.model.toLowerCase().includes("gemini")
+      ))
+  if (expectsPng && outputFormat !== "png")
+    throw invalid(
+      "This provider returns PNG; output_format must be png",
+      "output_format"
+    )
+  if (request.provider === "gemini" && background === "transparent")
+    throw invalid(
+      "Transparent backgrounds require provider: codex",
+      "background"
+    )
   return {
     prompt,
+    historyPolicy,
+    ...(request.provider
+      ? { provider: request.provider as ImageGenerationProvider }
+      : {}),
     ...(typeof request.model === "string" && request.model.trim()
       ? { model: request.model.trim() }
       : {}),
@@ -169,6 +225,7 @@ function toOpenAiResponse(
 ): Record<string, unknown> {
   return {
     created: Math.floor(Date.now() / 1000),
+    provider: result.provider,
     output_format: result.mimeType?.split("/")[1] ?? outputFormat,
     ...(result.background ? { background: result.background } : {}),
     data: [
@@ -183,25 +240,12 @@ function toOpenAiResponse(
   }
 }
 
-/**
- * Upstream failures answer 500, not 502: Cloudflare replaces an origin's
- * 502/504 body with its own error page, which would hide the provider's
- * message from callers reaching the bridge through a Worker or a proxied
- * zone.
- */
-function toGatewayError(error: unknown): HttpException {
-  return new HttpException(
-    {
-      error: {
-        message:
-          error instanceof Error ? error.message : "Image generation failed",
-        type: "server_error",
-        param: null,
-        code: "image_generation_failed",
-      },
-    },
-    500
-  )
+/** Preserve the gateway's existing OpenAI error and retry semantics. */
+function toGatewayError(error: unknown, reply?: FastifyReply): HttpException {
+  const rendered = renderOpenAiError(error)
+  if (rendered.retryAfterSeconds != null)
+    reply?.header("Retry-After", rendered.retryAfterSeconds)
+  return new HttpException(rendered.body, rendered.status)
 }
 
 /**
@@ -217,6 +261,7 @@ function toGatewayError(error: unknown): HttpException {
 @Controller("v1/images")
 @UseGuards(RequiredApiKeyGuard)
 @ApiSecurity("api-key")
+@ApiSecurity("bearer")
 export class ImagesController {
   constructor(
     private readonly images: ImageGenerationService,
@@ -252,6 +297,8 @@ export class ImagesController {
   ) {
     const request = parseImageRequest(body)
     const referenceImages = parseReferenceImages(body)
+    if (request.provider === "gemini" && referenceImages.length > 3)
+      throw invalid("Gemini accepts at most 3 reference images", "image")
     return this.respond(
       () => this.images.generateImage({ ...request, referenceImages }),
       request.outputFormat,
@@ -300,7 +347,7 @@ export class ImagesController {
     try {
       return toOpenAiResponse(await run(), outputFormat)
     } catch (error) {
-      throw toGatewayError(error)
+      throw toGatewayError(error, reply)
     }
   }
 }

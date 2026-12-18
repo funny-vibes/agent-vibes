@@ -4,7 +4,10 @@ import {
   codexCapabilitiesFromProfile,
   resolveCodexWireEffort,
 } from "./codex-model-catalog"
-import { projectCodexNativeRequest } from "./codex-native-projector"
+import {
+  projectCodexNativeRequest,
+  projectCodexToolChoice,
+} from "./codex-native-projector"
 import type {
   CodexInputItem,
   CodexProviderExecutionRequest,
@@ -89,8 +92,8 @@ export function buildCodexRequest(
       )
       wire.input = payload.input
       wire.instructions = payload.instructions
+      // Lite carries the tools in input; the backend still honours tool_choice.
       delete wire.tools
-      delete wire.tool_choice
     }
     // Lite requires an explicit false even when tools are already encoded in
     // input, absent, or the native caller requested parallel execution.
@@ -150,8 +153,11 @@ export function buildCodexRequest(
     request.textVerbosity,
     effectiveCapabilities
   )
-  if (text) {
-    codexRequest.text = text
+  if (text || request.textFormat) {
+    codexRequest.text = {
+      ...text,
+      ...(request.textFormat ? { format: request.textFormat } : {}),
+    }
   }
 
   const serviceTier = resolveServiceTierForRequest(
@@ -162,9 +168,11 @@ export function buildCodexRequest(
     codexRequest.service_tier = serviceTier
   }
 
-  if (responsesPayload.tools && responsesPayload.tools.length > 0) {
-    codexRequest.tools = responsesPayload.tools
-    codexRequest.tool_choice = request.toolChoice ?? "auto"
+  if (projection.tools && projection.tools.length > 0) {
+    // Lite moves the tools into input; tool_choice still applies to them.
+    if (responsesPayload.tools) codexRequest.tools = responsesPayload.tools
+    codexRequest.tool_choice =
+      projectCodexToolChoice(request.toolChoice, request.tools) ?? "auto"
   }
 
   const clientMetadata = request.clientMetadata

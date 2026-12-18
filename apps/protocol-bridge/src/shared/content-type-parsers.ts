@@ -26,14 +26,22 @@ declare module "fastify" {
   }
 }
 
+export interface ContentTypeParserOptions {
+  includeCursorConnectRpc?: boolean
+}
+
 /**
- * Register custom content type parsers for gRPC/ConnectRPC.
+ * Register custom content type parsers for Realtime SDP, audio multipart, and
+ * (in full mode) Cursor gRPC/ConnectRPC.
  * Must be called BEFORE NestFactory.create() to avoid conflicts with NestJS default parsers.
  */
 export function registerContentTypeParsers(
   fastify: FastifyInstance,
-  logger: Logger
+  logger: Logger,
+  options?: ContentTypeParserOptions
 ): void {
+  const includeCursorConnectRpc = options?.includeCursorConnectRpc ?? true
+
   fastify.addContentTypeParser(
     /^application\/sdp(?:\s*;.*)?$/i,
     { parseAs: "string", bodyLimit: 1_000_000 },
@@ -42,9 +50,13 @@ export function registerContentTypeParsers(
 
   fastify.addContentTypeParser(
     /^multipart\/form-data(?:\s*;.*)?$/i,
-    { parseAs: "buffer", bodyLimit: 1_100_000 },
+    { parseAs: "buffer", bodyLimit: 26 * 1024 * 1024 },
     (_request, body, done) => done(null, body)
   )
+
+  if (!includeCursorConnectRpc) {
+    return
+  }
 
   // application/connect+proto — bidirectional streaming (HTTP/2)
   fastify.addContentTypeParser(

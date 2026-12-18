@@ -18,7 +18,10 @@ import {
   ApiTags,
 } from "@nestjs/swagger"
 import type { FastifyReply } from "fastify"
-import { looksLikeRealCcCliRequest } from "../../llm/anthropic/oauth-cloaking"
+import {
+  CLAUDE_CODE_FORWARDED_HEADERS,
+  looksLikeRealCcCliRequest,
+} from "../../llm/anthropic/claude-code-client"
 import { ApiKeyGuard } from "../../shared/api-key.guard"
 import {
   bridgeModelsToGoogleModels,
@@ -36,6 +39,7 @@ import { MessagesService } from "./messages.service"
 @Controller("v1")
 @UseGuards(ApiKeyGuard)
 @ApiSecurity("api-key")
+@ApiSecurity("bearer")
 export class MessagesController {
   constructor(private readonly messagesService: MessagesService) {}
 
@@ -67,21 +71,7 @@ export class MessagesController {
   private pickAnthropicForwardHeaders(
     headers?: Record<string, string | string[] | undefined>
   ): Record<string, string> {
-    return this.pickHeaders(
-      [
-        "anthropic-version",
-        "anthropic-beta",
-        "anthropic-dangerous-direct-browser-access",
-        "x-app",
-        "x-stainless-retry-count",
-        "x-stainless-runtime",
-        "x-stainless-lang",
-        "x-stainless-timeout",
-        "x-cpa-claude-1m",
-        "user-agent",
-      ],
-      headers
-    )
+    return this.pickHeaders([...CLAUDE_CODE_FORWARDED_HEADERS], headers)
   }
 
   private pickCodexForwardHeaders(
@@ -231,11 +221,13 @@ export class MessagesController {
   @ApiBody({ type: CountTokensDto })
   async countTokens(
     @Body() body: Record<string, unknown>,
-    @Res({ passthrough: true }) res?: FastifyReply
+    @Res({ passthrough: true }) res?: FastifyReply,
+    @Headers() headers?: Record<string, string | string[] | undefined>
   ) {
     try {
       return await this.messagesService.countTokens(
-        body as unknown as CountTokensDto
+        body as unknown as CountTokensDto,
+        this.pickAnthropicForwardHeaders(headers)
       )
     } catch (error) {
       const rendered = renderAnthropicError(error)

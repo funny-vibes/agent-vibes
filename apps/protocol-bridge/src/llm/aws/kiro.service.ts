@@ -1,13 +1,5 @@
 /**
- * Kiro / AWS CodeWhisperer backend service.
- *
- * Implements the Claude-compatible streaming and non-streaming entry points
- * by translating the Anthropic Messages DTO into Kiro's
- * `generateAssistantResponse` payload, parsing the AWS binary Event Stream
- * response, and re-emitting Anthropic-compatible SSE events.
- *
- * Reference: https://github.com/Quorinex/Kiro-Go (proxy/kiro.go,
- * proxy/kiro_api.go, auth/oidc.go, pool/account.go).
+ * Official Kiro CLI V3 Responses and V2 Event Stream backend.
  */
 
 import { Injectable, Logger, OnModuleInit } from "@nestjs/common"
@@ -24,7 +16,6 @@ import { PersistenceService } from "../../persistence"
 import type { CreateMessageDto } from "../../protocol/anthropic/dto/create-message.dto"
 import type { AnthropicResponse, ContentBlock } from "../../shared/anthropic"
 import {
-  detectCurrentKiroVersion,
   getAccountConfigPathCandidates,
   resolveDefaultAccountConfigPath,
 } from "../../shared/protocol-bridge-paths"
@@ -64,8 +55,8 @@ import {
 } from "../shared/provider-physical-dispatch"
 import {
   CLAUDE_CURSOR_DISPLAY_MODELS,
-  canPublicClaudeModelUseKiro,
   doesModelSupportThinking,
+  detectModelFamily,
   type CursorDisplayModel,
 } from "../shared/model-registry"
 import { resolveThinkingIntentFromDto } from "../shared/thinking-intent"
@@ -79,17 +70,8 @@ import {
   type KiroDeviceAuthSession,
   type KiroDevicePollResult,
 } from "./builderid-device-flow"
-import {
-  KiroPromptCacheTracker,
-  billedKiroInputTokens,
-  type KiroPromptCacheUsage,
-} from "./cache-tracker"
 import { parseKiroEventStream } from "./event-stream"
-import {
-  buildKiroBaseHeaders,
-  buildStreamingHeaderValues,
-  type KiroClientConfig,
-} from "./headers"
+import { buildKiroCliHeaders } from "./headers"
 import {
   writeKiroCliLogin,
   writeKiroIdeLogin,
@@ -100,9 +82,15 @@ import {
   type DiscoveredKiroToken,
 } from "./local-import"
 import { refreshKiroToken, type KiroAuthMethod } from "./oidc"
+import { discoverKiroCliTokens } from "./cli-import"
+import {
+  buildKiroResponsesRequest,
+  parseKiroResponsesStream,
+} from "./responses"
 import type { KiroAdditionalModelRequestFields } from "./protocol-types"
 import {
   KIRO_ENDPOINTS,
+  getKiroProfileRegion,
   type KiroEndpoint,
   type KiroPayload,
   type KiroStreamCallback,
@@ -130,14 +118,10 @@ interface KiroAccount extends CooldownableAccount {
   clientId?: string
   clientSecret?: string
   registrationExpiresAt?: number
-  machineId: string
   profileArn?: string
   proxyUrl?: string
   maxContextTokens?: number
   priority: number
-  preferredEndpoint: "auto" | "kiro" | "codewhisperer"
-  endpointFallback: boolean
-  client?: Partial<KiroClientConfig>
   /** Kiro API Key (headless mode) — when set, used directly as Bearer token. */
   kiroApiKey?: string
   /** Promise guard so concurrent refreshes share one HTTP call. */
@@ -152,16 +136,6 @@ interface KiroEndpointCooldownState {
   backoffLevel: number
 }
 
-function mergeKiroClientConfig(
-  entry: KiroAccountFileEntry
-): Partial<KiroClientConfig> {
-  return {
-    kiroVersion: entry.kiroVersion || detectCurrentKiroVersion() || undefined,
-    systemVersion: entry.systemVersion,
-    nodeVersion: entry.nodeVersion,
-  }
-}
-
 interface KiroAccountFileEntry {
   label?: string
   authMethod?: string
@@ -172,23 +146,26 @@ interface KiroAccountFileEntry {
   clientId?: string
   clientSecret?: string
   registrationExpiresAt?: number
-  machineId?: string
   profileArn?: string
   provider?: string
   proxyUrl?: string
   maxContextTokens?: number
   priority?: number
-  preferredEndpoint?: string
-  endpointFallback?: boolean
-  kiroVersion?: string
-  systemVersion?: string
-  nodeVersion?: string
   /** Kiro API Key (headless mode, format: ksk_xxxxxxxx) */
   kiroApiKey?: string
 }
 
 interface KiroAccountConfigFile {
   accounts?: KiroAccountFileEntry[]
+}
+
+export interface KiroSyncResult {
+  synced: boolean
+  imported: number
+  skipped: number
+  accountCount: number
+  path: string
+  sources: string[]
 }
 
 type KiroLocalLoginKind = "ide" | "cli"
@@ -241,6 +218,8 @@ const STREAM_FIRST_CHUNK_TIMEOUT_MS = 5 * 60_000
 const STREAM_IDLE_TIMEOUT_MS = 2 * 60_000
 const ENDPOINT_QUOTA_BACKOFF_BASE_MS = 30_000
 const ENDPOINT_QUOTA_BACKOFF_MAX_MS = 15 * 60_000
+// A bounded, process-local routing map, not an upstream prompt-cache TTL.
+const MAX_CONVERSATION_ACCOUNT_BINDINGS = 1024
 
 /**
  * Per-request abort handle for a streaming Kiro generation.
@@ -258,17 +237,6 @@ interface KiroStreamRequestGuard {
   describeTimeout(): string
 }
 
-/** Fallback model IDs used when dynamic discovery has not yet completed. */
-const FALLBACK_KIRO_MODEL_IDS: string[] = [
-  "claude-sonnet-4-5",
-  "claude-sonnet-4-6",
-  "claude-opus-4-5",
-  "claude-opus-4-6",
-  "claude-opus-4-7",
-  "claude-opus-4-8",
-  "claude-haiku-4-5",
-]
-
 @Injectable()
 export class KiroService implements OnModuleInit {
   private readonly logger = new Logger(KiroService.name)
@@ -276,7 +244,7 @@ export class KiroService implements OnModuleInit {
   private accountIndex = 0
   private accountsConfigPath: string | null = null
   private accountStateStore: BackendAccountStateStore
-  private readonly cacheTracker = new KiroPromptCacheTracker()
+  private readonly conversationAccounts = new Map<string, string>()
   /**
    * Active Builder ID device-auth sessions, keyed by sessionId.  Sessions are
    * created by `startBuilderIdLogin()` and consumed by `pollBuilderIdLogin()`.
@@ -285,7 +253,6 @@ export class KiroService implements OnModuleInit {
   private readonly deviceAuthSessions = new Map<string, KiroDeviceAuthSession>()
   /** Dynamically discovered models from the Kiro API. */
   private discoveredModels: KiroModelInfo[] = []
-  private discoveredModelsFetchedAt = 0
 
   constructor(
     private readonly configService: ConfigService,
@@ -384,13 +351,8 @@ export class KiroService implements OnModuleInit {
     }
     if (this.accounts.length === 0) return
 
-    // Pick the warmup model: prefer the first discovered model, otherwise the
-    // first fallback. Using a single dominant model keeps quota impact bounded
-    // while still priming the most common path.
-    const warmupModel =
-      this.discoveredModels[0]?.modelId ||
-      FALLBACK_KIRO_MODEL_IDS[0] ||
-      "claude-opus-4.7"
+    const warmupModel = this.discoveredModels[0]?.modelId
+    if (!warmupModel) return
 
     // Limit warmup parallelism to one account at a time so a configuration
     // mistake (e.g. all 5 accounts down) cannot stampede.
@@ -468,14 +430,7 @@ export class KiroService implements OnModuleInit {
 
   supportsModel(model: string): boolean {
     if (!this.isAvailable()) return false
-    // Once discovery succeeds it is authoritative. Cursor-facing Claude
-    // aliases use hyphenated / thinking IDs, while Kiro reports dotted IDs;
-    // findDiscoveredModel() resolves both forms through the shared mapping.
-    if (this.discoveredModels.length > 0) {
-      return this.findDiscoveredModel(model) !== undefined
-    }
-    // Before discovery completes, retain the static Claude fallback.
-    return canPublicClaudeModelUseKiro(model)
+    return this.findDiscoveredModel(model) !== undefined
   }
 
   /**
@@ -504,10 +459,15 @@ export class KiroService implements OnModuleInit {
     )
     const account = this.accounts.find((a) => !isAccountDisabled(a))
     try {
-      const payload = this.buildKiroPayload(
-        dto,
-        account ?? ({ profileArn: undefined } as unknown as KiroAccount)
-      )
+      const selected = account ?? ({ profileArn: undefined } as KiroAccount)
+      const endpoints = this.getBaseOrderedEndpoints(selected)
+      const disabled =
+        this.prepareAdditionalModelRequestFields(dto)?.thinking?.type ===
+        "disabled"
+      const endpoint = disabled
+        ? endpoints.find((entry) => entry.protocol !== "responses")!
+        : endpoints[0]!
+      const { payload } = this.buildTransportRequest(dto, selected, endpoint)
       return Buffer.byteLength(JSON.stringify(payload), "utf-8")
     } catch {
       // Translation failed (malformed DTO). Fall back to the raw DTO
@@ -551,12 +511,9 @@ export class KiroService implements OnModuleInit {
   }
 
   getPublicModelIds(): string[] {
-    if (this.discoveredModels.length > 0) {
-      return this.discoveredModels
-        .filter((m) => m.modelId !== "auto")
-        .map((m) => m.modelId)
-    }
-    return [...FALLBACK_KIRO_MODEL_IDS]
+    return this.discoveredModels
+      .filter((model) => model.modelId !== "auto")
+      .map((model) => model.modelId)
   }
 
   getCursorDisplayModels(): CursorDisplayModel[] {
@@ -576,38 +533,27 @@ export class KiroService implements OnModuleInit {
               mapKiroModel(candidate.name).toLowerCase() === mappedModelId
           )
 
-        if (curatedModel) {
-          return curatedModel
-        }
-
         const displayName = model.modelName.trim() || modelId
         return {
-          name: modelId,
-          displayName,
-          shortName: displayName,
-          family: "claude" as const,
+          ...(curatedModel || {
+            name: modelId,
+            displayName,
+            shortName: displayName,
+          }),
+          family: detectModelFamily(modelId),
           isThinking:
+            !!model.additionalModelRequestFieldsSchema ||
             doesModelSupportThinking(modelId) ||
             /thinking/i.test(`${modelId} ${model.modelName}`),
+          supportsImages: model.supportedInputTypes?.includes("IMAGE"),
+          contextTokenLimit: model.tokenLimits?.maxInputTokens,
+          contextTokenLimitForMaxMode: model.tokenLimits?.maxInputTokens,
         }
       })
   }
 
   getDiscoveredModels(): KiroModelInfo[] {
-    if (this.discoveredModels.length > 0) {
-      return this.discoveredModels
-    }
-    // Fallback: return static model entries so Cursor still shows them
-    // even when dynamic discovery failed (e.g. token expired).
-    if (!this.isAvailable()) return []
-    return FALLBACK_KIRO_MODEL_IDS.map((id) => ({
-      modelId: id,
-      modelName: id
-        .replace(/^claude-/, "Claude ")
-        .replace(/-/g, " ")
-        .replace(/(\d)/, " $1")
-        .trim(),
-    }))
+    return this.discoveredModels
   }
 
   getPoolStatus(): BackendPoolStatus {
@@ -710,15 +656,17 @@ export class KiroService implements OnModuleInit {
    * how many accounts were imported plus the destination path so the
    * dashboard can display it.
    */
-  async syncFromLocalCaches(): Promise<{
-    synced: boolean
-    imported: number
-    skipped: number
-    accountCount: number
-    path: string
-    sources: string[]
-  }> {
-    const tokens = discoverLocalKiroTokens()
+  async syncFromLocalCaches(): Promise<KiroSyncResult> {
+    return this.syncDiscoveredTokens(discoverLocalKiroTokens())
+  }
+
+  async syncFromCli(): Promise<KiroSyncResult> {
+    return this.syncDiscoveredTokens(discoverKiroCliTokens())
+  }
+
+  private async syncDiscoveredTokens(
+    tokens: DiscoveredKiroToken[]
+  ): Promise<KiroSyncResult> {
     const path = this.getAccountsFilePath()
 
     if (tokens.length === 0) {
@@ -1103,10 +1051,9 @@ export class KiroService implements OnModuleInit {
         await this.ensureProfileArn(account)
         const usage = await getKiroUsageLimits({
           accessToken: account.accessToken,
-          machineId: account.machineId,
           proxyUrl: account.proxyUrl,
-          client: account.client,
           profileArn: account.profileArn,
+          region: account.region,
           tokenType: account.authMethod === "api_key" ? "API_KEY" : undefined,
         })
         const breakdown = usage.usageBreakdownList?.[0]
@@ -1116,7 +1063,7 @@ export class KiroService implements OnModuleInit {
         const subType = parseSubscriptionType(
           usage.subscriptionInfo?.subscriptionTitle ||
             usage.subscriptionInfo?.subscriptionName ||
-            usage.subscriptionInfo?.subscriptionType ||
+            usage.subscriptionInfo?.type ||
             ""
         )
         const email = usage.userInfo?.email || null
@@ -1338,9 +1285,6 @@ export class KiroService implements OnModuleInit {
         typeof entry.registrationExpiresAt === "number"
           ? entry.registrationExpiresAt
           : undefined,
-      machineId:
-        (entry.machineId || "").trim() ||
-        crypto.createHash("md5").update(stateKey).digest("hex"),
       profileArn: entry.profileArn?.trim() || undefined,
       proxyUrl: entry.proxyUrl?.trim() || undefined,
       maxContextTokens:
@@ -1351,13 +1295,6 @@ export class KiroService implements OnModuleInit {
         typeof entry.priority === "number" && Number.isFinite(entry.priority)
           ? entry.priority
           : 0,
-      preferredEndpoint:
-        entry.preferredEndpoint === "kiro" ||
-        entry.preferredEndpoint === "codewhisperer"
-          ? entry.preferredEndpoint
-          : "auto",
-      endpointFallback: entry.endpointFallback !== false,
-      client: mergeKiroClientConfig(entry),
       kiroApiKey: authMethod === "api_key" ? kiroApiKey : undefined,
       cooldownUntil: 0,
       modelStates: new Map(),
@@ -1402,7 +1339,12 @@ export class KiroService implements OnModuleInit {
    */
   private findAvailableAccount(
     model: string,
-    options?: { exclude?: Set<string>; startOffset?: number; now?: number }
+    options?: {
+      exclude?: Set<string>
+      startOffset?: number
+      now?: number
+      protocol?: KiroEndpoint["protocol"]
+    }
   ): KiroAccount | null {
     if (this.accounts.length === 0) return null
     const now = options?.now ?? Date.now()
@@ -1419,17 +1361,26 @@ export class KiroService implements OnModuleInit {
       if (exclude && exclude.has(account.stateKey)) continue
       if (
         isAccountAvailableForModel(account, model, now) &&
-        this.hasAvailableEndpointForModel(account, model, now)
+        this.hasAvailableEndpointForModel(
+          account,
+          model,
+          now,
+          options?.protocol
+        )
       ) {
         eligible.push({ account, rotationRank: offset })
       }
     }
     if (eligible.length === 0) return null
 
-    // Score each candidate: lower is better.
-    //   - backoffLevel for this model (0 if never 429'd)
-    //   - then rotation rank, so ties keep round-robin behaviour
+    // Score each candidate:
+    //   1. Higher configured priority wins (matching AnthropicApiService)
+    //   2. Lower historical backoffLevel for this model (0 if never 429'd)
+    //   3. Lower rotationRank, so ties keep round-robin behaviour
     eligible.sort((a, b) => {
+      if (a.account.priority !== b.account.priority) {
+        return b.account.priority - a.account.priority
+      }
       const aLevel = a.account.modelStates.get(model)?.backoffLevel ?? 0
       const bLevel = b.account.modelStates.get(model)?.backoffLevel ?? 0
       if (aLevel !== bLevel) return aLevel - bLevel
@@ -1441,9 +1392,12 @@ export class KiroService implements OnModuleInit {
   private hasAvailableEndpointForModel(
     account: KiroAccount,
     model: string,
-    now: number
+    now: number,
+    protocol?: KiroEndpoint["protocol"]
   ): boolean {
-    return this.getOrderedEndpoints(account, model, now).length > 0
+    return this.getOrderedEndpoints(account, model, now).some(
+      (endpoint) => protocol === undefined || endpoint.protocol === protocol
+    )
   }
 
   private indexOfAccount(account: KiroAccount): number {
@@ -1476,7 +1430,11 @@ export class KiroService implements OnModuleInit {
     }
   }
 
-  private pickAccountOrThrow(model: string): KiroAccount {
+  private pickAccountOrThrow(
+    model: string,
+    conversationId?: string,
+    protocol?: KiroEndpoint["protocol"]
+  ): KiroAccount {
     if (this.accounts.length === 0) {
       throw new BackendAccountPoolUnavailableError(
         "No Kiro accounts configured",
@@ -1484,11 +1442,39 @@ export class KiroService implements OnModuleInit {
       )
     }
 
-    const picked = this.findAvailableAccount(model)
+    const bindingKey =
+      conversationId === undefined
+        ? undefined
+        : JSON.stringify([model, conversationId])
+    const boundKey =
+      bindingKey === undefined
+        ? undefined
+        : this.conversationAccounts.get(bindingKey)
+    const bound = this.accounts.find((account) => account.stateKey === boundKey)
+    const now = Date.now()
+    // Keep a usable conversation on its existing account instead of rotating
+    // its prompt prefix across accounts. Cooldown/disablement still wins.
+    const reusable =
+      bound &&
+      isAccountAvailableForModel(bound, model, now) &&
+      this.hasAvailableEndpointForModel(bound, model, now, protocol)
+    const picked = reusable
+      ? bound
+      : this.findAvailableAccount(model, { protocol })
     if (picked) {
-      const idx = this.indexOfAccount(picked)
-      if (idx >= 0) {
-        this.accountIndex = (idx + 1) % this.accounts.length
+      if (!reusable) {
+        const idx = this.indexOfAccount(picked)
+        if (idx >= 0) this.accountIndex = (idx + 1) % this.accounts.length
+      }
+      if (bindingKey !== undefined) {
+        this.conversationAccounts.delete(bindingKey)
+        this.conversationAccounts.set(bindingKey, picked.stateKey)
+        if (
+          this.conversationAccounts.size > MAX_CONVERSATION_ACCOUNT_BINDINGS
+        ) {
+          const oldest = this.conversationAccounts.keys().next().value!
+          this.conversationAccounts.delete(oldest)
+        }
       }
       return picked
     }
@@ -1539,7 +1525,16 @@ export class KiroService implements OnModuleInit {
     const model = this.resolveCooldownModel(dispatch.attempt.model)
     let account: KiroAccount | undefined
     try {
-      account = this.pickAccountOrThrow(model)
+      const protocol =
+        this.prepareAdditionalModelRequestFields(dispatch.request)?.thinking
+          ?.type === "disabled"
+          ? "eventstream"
+          : undefined
+      account = this.pickAccountOrThrow(
+        model,
+        dispatch.request._conversationId,
+        protocol
+      )
       return account
     } catch (error) {
       throw this.toRetryableKiroPhysicalFailure(error, model, account)
@@ -1592,6 +1587,10 @@ export class KiroService implements OnModuleInit {
           region: account.region,
           proxyUrl: account.proxyUrl,
         })
+        const previousCredentials = {
+          accessToken: account.accessToken,
+          refreshToken: account.refreshToken,
+        }
         account.accessToken = result.accessToken
         account.refreshToken = result.refreshToken
         account.expiresAt = result.expiresAt
@@ -1599,7 +1598,7 @@ export class KiroService implements OnModuleInit {
           account.profileArn = result.profileArn
         }
         // Persist to disk so next restart has fresh token.
-        this.persistTokenToDisk(account)
+        this.persistTokenToDisk(account, previousCredentials)
         this.mirrorLocalLoginsIfSelected(account)
         this.logger.log(
           `[Kiro] Refreshed access token for ${account.label || account.stateKey.slice(0, 12)} (expiresAt=${account.expiresAt})`
@@ -1662,7 +1661,7 @@ export class KiroService implements OnModuleInit {
     if (account.authMethod === "api_key") return
     if (account.profileArn) return
 
-    // Mirror Kiro-Go's ResolveProfileArn: retry ListAvailableProfiles on
+    // Resolve a missing profile through the CLI management operation on
     // transient failures (network / 5xx / 429), then fall back to a token
     // refresh whose response may carry the profileArn (social accounts).
     // IdC/Enterprise accounts get their ARN from ListAvailableProfiles; the
@@ -1675,9 +1674,8 @@ export class KiroService implements OnModuleInit {
       try {
         const arn = await listAvailableProfileArn({
           accessToken: account.accessToken,
-          machineId: account.machineId,
           proxyUrl: account.proxyUrl,
-          client: account.client,
+          region: account.region,
         })
         if (arn) {
           account.profileArn = arn
@@ -1710,21 +1708,9 @@ export class KiroService implements OnModuleInit {
     // Fallback: a forced token refresh may return profileArn (social).
     if (account.refreshToken) {
       try {
-        const result = await refreshKiroToken({
-          authMethod: account.authMethod,
-          refreshToken: account.refreshToken,
-          clientId: account.clientId,
-          clientSecret: account.clientSecret,
-          region: account.region,
-          proxyUrl: account.proxyUrl,
-        })
-        account.accessToken = result.accessToken
-        account.refreshToken = result.refreshToken
-        account.expiresAt = result.expiresAt
-        if (result.profileArn) {
-          account.profileArn = result.profileArn
+        await this.ensureFreshToken(account, { force: true })
+        if (account.profileArn) {
           this.persistAccountStates()
-          this.persistTokenToDisk(account)
           this.logger.log(
             `[Kiro] Resolved profileArn via refresh for ${account.label || account.stateKey.slice(0, 12)}`
           )
@@ -1740,27 +1726,11 @@ export class KiroService implements OnModuleInit {
   // ── Endpoint helpers ────────────────────────────────────────────────────
 
   private getBaseOrderedEndpoints(account: KiroAccount): KiroEndpoint[] {
-    const fallback = account.endpointFallback
-    let primary = 0
-    switch (account.preferredEndpoint) {
-      case "kiro":
-        primary = 0
-        break
-      case "codewhisperer":
-        primary = 1
-        break
-      default:
-        return [...KIRO_ENDPOINTS]
-    }
-    if (!fallback) {
-      return [KIRO_ENDPOINTS[primary]!]
-    }
-    const ordered: KiroEndpoint[] = [KIRO_ENDPOINTS[primary]!]
-    for (let i = 0; i < KIRO_ENDPOINTS.length; i++) {
-      if (i === primary) continue
-      ordered.push(KIRO_ENDPOINTS[i]!)
-    }
-    return ordered
+    const region = getKiroProfileRegion(account.profileArn, account.region)
+    return KIRO_ENDPOINTS.map((endpoint) => ({
+      ...endpoint,
+      url: endpoint.url.replace(".us-east-1.", `.${region}.`),
+    }))
   }
 
   private getOrderedEndpoints(
@@ -1967,8 +1937,40 @@ export class KiroService implements OnModuleInit {
   ): KiroAdditionalModelRequestFields | undefined {
     const intent = resolveThinkingIntentFromDto(dto)
     if (!intent) return undefined
-
-    return this.intentToKiroFields(intent)
+    if (intent.mode === "disabled") {
+      const schema = this.findDiscoveredModel(
+        dto.model
+      )?.additionalModelRequestFieldsSchema
+      const props = schema?.properties as
+        | {
+            reasoning?: { properties?: { effort?: { enum?: unknown[] } } }
+            thinking?: { properties?: { type?: { enum?: unknown[] } } }
+          }
+        | undefined
+      if (props?.reasoning?.properties?.effort?.enum?.includes("none")) {
+        return { output_config: { effort: "none" } }
+      }
+      const types = props?.thinking?.properties?.type?.enum
+      if (Array.isArray(types) && !types.includes("disabled")) {
+        throw new BackendApiError(
+          `Kiro model ${dto.model} does not support disabling thinking`,
+          {
+            backend: "kiro",
+            statusCode: 400,
+            errorClass: "request_shape_invalid",
+          }
+        )
+      }
+    }
+    const fields = this.intentToKiroFields(intent)
+    const display = dto.thinking?.display
+    if (
+      fields?.thinking &&
+      (display === "omitted" || display === "summarized")
+    ) {
+      fields.thinking.display = display
+    }
+    return fields
   }
 
   private intentToKiroFields(
@@ -2040,16 +2042,13 @@ export class KiroService implements OnModuleInit {
   }
 
   /**
-   * Classify a Kiro / CodeWhisperer non-2xx response into the unified
+   * Classify a Kiro runtime non-2xx response into the unified
    * BackendErrorClass taxonomy. Reads the structured `reason` field
    * from the JSON body (a stable upstream enum) ahead of any prose
    * matching, so this classifier survives upstream rephrasing.
    *
-   * The two endpoints in this backend (Kiro IDE + CodeWhisperer) emit
-   * slightly different message strings for the same underlying
-   * condition; both carry the same `reason` enum value, which is what
-   * we key on. See backend-error-class.ts for the cross-provider
-   * taxonomy and downstream policy.
+   * See backend-error-class.ts for the cross-provider taxonomy and
+   * downstream retry policy.
    */
   private classifyKiroResponseError(
     status: number,
@@ -2138,7 +2137,9 @@ export class KiroService implements OnModuleInit {
     if (
       error instanceof Error &&
       !(error instanceof BackendApiError) &&
-      error.message.startsWith("Kiro stream closed without producing")
+      (error.message.startsWith("Kiro stream closed without producing") ||
+        error.message.startsWith("Kiro event stream") ||
+        error.message.startsWith("Kiro Responses stream"))
     ) {
       return new BackendApiError(error.message, {
         backend: "kiro",
@@ -2291,6 +2292,24 @@ export class KiroService implements OnModuleInit {
     return "unknown abort reason"
   }
 
+  private buildTransportRequest(
+    dto: CreateMessageDto,
+    account: KiroAccount,
+    endpoint: KiroEndpoint
+  ) {
+    if (endpoint.protocol === "responses") {
+      return buildKiroResponsesRequest(
+        dto,
+        account.profileArn,
+        this.prepareAdditionalModelRequestFields(dto)
+      )
+    }
+    const payload = this.buildKiroPayload(dto, account)
+    payload.conversationState.currentMessage.userInputMessage.origin =
+      endpoint.origin
+    return { payload, reverseToolMap: new Map<string, string>() }
+  }
+
   private buildKiroPayload(
     dto: CreateMessageDto,
     account: KiroAccount
@@ -2376,7 +2395,14 @@ export class KiroService implements OnModuleInit {
       throw this.toRetryableKiroPhysicalFailure(error, model, account)
     }
 
-    const endpoint = this.getOrderedEndpoints(account, model)[0]
+    const fields = this.prepareAdditionalModelRequestFields(dto)
+    const candidates = this.getOrderedEndpoints(account, model)
+    // The V2 model schema explicitly supports disabled thinking; V3's
+    // captured Responses path expresses effort rather than a thinking.type.
+    const endpoint =
+      fields?.thinking?.type === "disabled"
+        ? candidates.find((candidate) => candidate.protocol !== "responses")
+        : candidates[0]
     if (!endpoint) {
       const recovery = this.getEarliestRecoveryForModel(model)
       throw new ProviderAttemptRetryableError(
@@ -2391,29 +2417,27 @@ export class KiroService implements OnModuleInit {
       )
     }
 
-    const payload = this.buildKiroPayload(dto, account)
-    payload.conversationState.currentMessage.userInputMessage.origin =
-      endpoint.origin
+    const { payload, reverseToolMap } = this.buildTransportRequest(
+      dto,
+      account,
+      endpoint
+    )
 
     const url = endpoint.url
-    const host = new URL(url).host
-    const headerValues = buildStreamingHeaderValues({
-      machineId: account.machineId,
-      host,
-      client: account.client,
-    })
-    const headers = buildKiroBaseHeaders({
-      accessToken: account.accessToken,
-      values: headerValues,
-      extra: {
-        "Content-Type": "application/json",
-        Accept: "*/*",
-        "x-amzn-kiro-agent-mode": "vibe",
-        "x-amzn-codewhisperer-optout": "true",
-        "amz-sdk-request": "attempt=1; max=3",
-        "amz-sdk-invocation-id": randomUUID(),
-      },
-    })
+    const headers: Record<string, string> = {
+      ...buildKiroCliHeaders(
+        endpoint.protocol === "responses" ? account.profileArn : undefined
+      ),
+      ...(endpoint.protocol === "responses"
+        ? { "x-amzn-kiro-origin": "AI_EDITOR" }
+        : {}),
+      "Content-Type":
+        endpoint.protocol === "responses"
+          ? "application/json"
+          : "application/x-amz-json-1.0",
+      Accept: endpoint.protocol === "responses" ? "text/event-stream" : "*/*",
+      Authorization: `Bearer ${account.accessToken}`,
+    }
     if (endpoint.amzTarget) {
       headers["X-Amz-Target"] = endpoint.amzTarget
     }
@@ -2564,14 +2588,32 @@ export class KiroService implements OnModuleInit {
         })
       }
 
+      const streamCallback: KiroStreamCallback =
+        dto.thinking?.display === "omitted"
+          ? {
+              ...callback,
+              onText: (text, thinking) => {
+                if (!thinking) callback.onText?.(text, false)
+              },
+            }
+          : callback
       try {
-        await parseKiroEventStream(
-          response.body,
-          callback,
-          streamGuard.signal,
-          () => streamGuard.noteActivity(),
-          { recoverInlineToolCalls }
-        )
+        if (endpoint.protocol === "responses") {
+          await parseKiroResponsesStream(
+            response.body,
+            streamCallback,
+            reverseToolMap,
+            streamGuard.signal,
+            () => streamGuard.noteActivity()
+          )
+        } else
+          await parseKiroEventStream(
+            response.body,
+            streamCallback,
+            streamGuard.signal,
+            () => streamGuard.noteActivity(),
+            { recoverInlineToolCalls }
+          )
       } catch (parseError) {
         throw this.tagKiroStreamParseError(parseError)
       }
@@ -2759,8 +2801,7 @@ export class KiroService implements OnModuleInit {
     dto: CreateMessageDto,
     inputTokens: number,
     outputTokens: number,
-    durationMs: number,
-    cacheUsage?: KiroPromptCacheUsage
+    durationMs: number
   ): void {
     this.usageStats.recordKiroUsage({
       transport: "messages",
@@ -2768,8 +2809,6 @@ export class KiroService implements OnModuleInit {
       accountKey: account.stateKey,
       accountLabel: account.label || account.stateKey.slice(0, 12),
       inputTokens,
-      cachedInputTokens: cacheUsage?.cacheReadInputTokens,
-      cacheCreationInputTokens: cacheUsage?.cacheCreationInputTokens,
       outputTokens,
       durationMs,
     })
@@ -2790,18 +2829,12 @@ export class KiroService implements OnModuleInit {
     const collected = {
       inputTokens: 0,
       outputTokens: 0,
+      stopReason: "",
     }
 
-    // Compute simulated cache usage before sending the request so the
-    // billed input_tokens can be reported as Anthropic-style cache_read /
-    // cache_creation. Kiro / CodeWhisperer does not expose these counters
-    // upstream, so the tracker fills the gap client-side.
+    // Kiro's captured usage has no cache-token breakdown. Keep the existing
+    // input estimate, but never subtract locally guessed cache hits from it.
     const estimatedInputTokens = this.estimateRequestInputTokens(dto)
-    const cacheProfile = this.cacheTracker.buildProfile(
-      dto,
-      estimatedInputTokens
-    )
-    const cacheUsage = this.cacheTracker.compute(account.stateKey, cacheProfile)
 
     const callback: KiroStreamCallback = {
       onText: (text, isThinking) => {
@@ -2816,12 +2849,12 @@ export class KiroService implements OnModuleInit {
         collected.inputTokens = input
         collected.outputTokens = output
       },
+      onStopReason: (reason) => {
+        collected.stopReason = reason
+      },
     }
 
     await this.callKiro(dispatch, account, callback)
-    // Persist the breakpoints only after a successful response so a failed
-    // request does not poison the cache state.
-    this.cacheTracker.update(account.stateKey, cacheProfile)
 
     if (collected.inputTokens <= 0) {
       collected.inputTokens = estimatedInputTokens
@@ -2832,8 +2865,7 @@ export class KiroService implements OnModuleInit {
       dto,
       collected.inputTokens,
       collected.outputTokens,
-      Date.now() - startedAt,
-      cacheUsage
+      Date.now() - startedAt
     )
 
     const blocks: ContentBlock[] = []
@@ -2851,31 +2883,17 @@ export class KiroService implements OnModuleInit {
       })
     }
 
-    const billedInput = billedKiroInputTokens(collected.inputTokens, cacheUsage)
-    const includeCache = cacheProfile != null
-
     return {
       id: `msg_${randomUUID()}`,
       type: "message",
       role: "assistant",
       content: blocks,
       model: mapKiroModel(dto.model || ""),
-      stop_reason: toolUses.length > 0 ? "tool_use" : "end_turn",
+      stop_reason:
+        collected.stopReason || (toolUses.length > 0 ? "tool_use" : "end_turn"),
       usage: {
-        input_tokens: billedInput,
+        input_tokens: collected.inputTokens,
         output_tokens: collected.outputTokens,
-        ...(includeCache
-          ? {
-              cache_read_input_tokens: cacheUsage.cacheReadInputTokens,
-              cache_creation_input_tokens: cacheUsage.cacheCreationInputTokens,
-              cache_creation: {
-                ephemeral_5m_input_tokens:
-                  cacheUsage.cacheCreation5mInputTokens,
-                ephemeral_1h_input_tokens:
-                  cacheUsage.cacheCreation1hInputTokens,
-              },
-            }
-          : {}),
       },
     }
   }
@@ -2893,14 +2911,7 @@ export class KiroService implements OnModuleInit {
     const messageId = `msg_${randomUUID()}`
     const modelId = mapKiroModel(dto.model || "")
 
-    // Pre-compute the simulated cache usage so message_start can advertise the
-    // cache_read tokens and the closing message_delta can settle the bill.
     const estimatedInputTokens = this.estimateRequestInputTokens(dto)
-    const cacheProfile = this.cacheTracker.buildProfile(
-      dto,
-      estimatedInputTokens
-    )
-    const cacheUsage = this.cacheTracker.compute(account.stateKey, cacheProfile)
 
     const events: string[] = []
     const eventQueue: Array<{ resolve?: () => void }> = []
@@ -2922,26 +2933,13 @@ export class KiroService implements OnModuleInit {
       inputTokens: number,
       outputTokens: number
     ): Record<string, unknown> => {
-      const billed = billedKiroInputTokens(inputTokens, cacheUsage)
-      const usage: Record<string, unknown> = {
-        input_tokens: billed,
+      return {
+        input_tokens: inputTokens,
         output_tokens: outputTokens,
       }
-      if (cacheProfile != null) {
-        usage["cache_read_input_tokens"] = cacheUsage.cacheReadInputTokens
-        usage["cache_creation_input_tokens"] =
-          cacheUsage.cacheCreationInputTokens
-        usage["cache_creation"] = {
-          ephemeral_5m_input_tokens: cacheUsage.cacheCreation5mInputTokens,
-          ephemeral_1h_input_tokens: cacheUsage.cacheCreation1hInputTokens,
-        }
-      }
-      return usage
     }
 
-    // Initial Claude SSE preamble. The opening message_start carries the
-    // cache_read_input_tokens so clients that bill on the initial event
-    // (e.g. Cursor's usage panel) get the right numbers right away.
+    // Cache counters are omitted: the upstream has not reported them.
     emit(
       sseEvent("message_start", {
         type: "message_start",
@@ -2965,6 +2963,7 @@ export class KiroService implements OnModuleInit {
     const toolUseBlockMeta = new Map<string, number>()
     let collectedInput = 0
     let collectedOutput = 0
+    let collectedStopReason = ""
 
     const closeTextBlock = () => {
       if (!textBlockOpen) return
@@ -3071,15 +3070,15 @@ export class KiroService implements OnModuleInit {
         collectedInput = input
         collectedOutput = output
       },
+      onStopReason: (reason) => {
+        collectedStopReason = reason
+      },
     }
 
     const runner = (async () => {
       let completedNormally = false
       try {
         await this.callKiro(dispatch, account, callback, abortSignal)
-        // Persist the breakpoints only after a successful response so a
-        // failed turn does not poison the cache state of this account.
-        this.cacheTracker.update(account.stateKey, cacheProfile)
         completedNormally = true
       } catch (error) {
         streamError = error as Error
@@ -3107,7 +3106,9 @@ export class KiroService implements OnModuleInit {
           if (collectedInput <= 0) {
             collectedInput = estimatedInputTokens
           }
-          const stopReason = toolUseBlockMeta.size > 0 ? "tool_use" : "end_turn"
+          const stopReason =
+            collectedStopReason ||
+            (toolUseBlockMeta.size > 0 ? "tool_use" : "end_turn")
           emit(
             sseEvent("message_delta", {
               type: "message_delta",
@@ -3146,8 +3147,7 @@ export class KiroService implements OnModuleInit {
         dto,
         collectedInput,
         collectedOutput,
-        Date.now() - startedAt,
-        cacheUsage
+        Date.now() - startedAt
       )
     }
 
@@ -3393,16 +3393,153 @@ export class KiroService implements OnModuleInit {
     this.accountsConfigPath = filePath
   }
 
-  /** Refresh the in-memory account list from disk after a sync/login. */
-  private reloadAccounts(): void {
-    const fresh = this.loadAllAccountsFromFile()
+  private getCredentialFingerprint(account: KiroAccount): string {
+    const material =
+      account.kiroApiKey?.trim() ||
+      account.refreshToken?.trim() ||
+      account.accessToken?.trim() ||
+      ""
+    return material
+      ? crypto.createHash("sha256").update(material).digest("hex").slice(0, 16)
+      : ""
+  }
+
+  /**
+   * Hot-reload Kiro accounts from disk without clobbering active in-memory
+   * cooldowns, endpoint states, or env-backed accounts.
+   * Returns total number of added/updated/removed accounts.
+   */
+  reloadAccounts(): number {
+    const freshFileAccounts = this.loadAllAccountsFromFile()
+    const freshByKey = new Map(freshFileAccounts.map((a) => [a.stateKey, a]))
+    const existingByKey = new Map(this.accounts.map((a) => [a.stateKey, a]))
     const persisted = this.accountStateStore.loadStates("kiro")
-    for (const account of fresh) {
-      this.applyPersistedAccountState(account, persisted.get(account.stateKey))
+
+    let added = 0
+    let updated = 0
+    let removed = 0
+
+    const nextAccounts: KiroAccount[] = this.accounts.filter(
+      (account) => account.source === "env"
+    )
+
+    for (const fresh of freshFileAccounts) {
+      const existing = existingByKey.get(fresh.stateKey)
+      if (!existing || existing.source !== "file") {
+        this.applyPersistedAccountState(fresh, persisted.get(fresh.stateKey))
+        nextAccounts.push(fresh)
+        added++
+        continue
+      }
+
+      const previousFingerprint = this.getCredentialFingerprint(existing)
+      let changed = false
+
+      if (existing.label !== fresh.label) {
+        existing.label = fresh.label
+        changed = true
+      }
+      if (existing.provider !== fresh.provider) {
+        existing.provider = fresh.provider
+        changed = true
+      }
+      if (existing.region !== fresh.region) {
+        existing.region = fresh.region
+        changed = true
+      }
+      if (existing.accessToken !== fresh.accessToken) {
+        existing.accessToken = fresh.accessToken
+        changed = true
+      }
+      if (existing.refreshToken !== fresh.refreshToken) {
+        existing.refreshToken = fresh.refreshToken
+        changed = true
+      }
+      if (existing.expiresAt !== fresh.expiresAt) {
+        existing.expiresAt = fresh.expiresAt
+        changed = true
+      }
+      if (existing.clientId !== fresh.clientId) {
+        existing.clientId = fresh.clientId
+        changed = true
+      }
+      if (existing.clientSecret !== fresh.clientSecret) {
+        existing.clientSecret = fresh.clientSecret
+        changed = true
+      }
+      if (existing.registrationExpiresAt !== fresh.registrationExpiresAt) {
+        existing.registrationExpiresAt = fresh.registrationExpiresAt
+        changed = true
+      }
+      if (existing.profileArn !== fresh.profileArn) {
+        existing.profileArn = fresh.profileArn
+        changed = true
+      }
+      if (existing.proxyUrl !== fresh.proxyUrl) {
+        existing.proxyUrl = fresh.proxyUrl
+        changed = true
+      }
+      if (existing.maxContextTokens !== fresh.maxContextTokens) {
+        existing.maxContextTokens = fresh.maxContextTokens
+        changed = true
+      }
+      if (existing.priority !== fresh.priority) {
+        existing.priority = fresh.priority
+        changed = true
+      }
+      if (existing.kiroApiKey !== fresh.kiroApiKey) {
+        existing.kiroApiKey = fresh.kiroApiKey
+        changed = true
+      }
+
+      const nextFingerprint = this.getCredentialFingerprint(existing)
+      if (
+        isAccountDisabled(existing) &&
+        nextFingerprint &&
+        nextFingerprint !== previousFingerprint
+      ) {
+        clearAccountDisablement(existing)
+        changed = true
+      }
+
+      if (changed) {
+        updated++
+      }
+      nextAccounts.push(existing)
     }
-    this.accounts = fresh
+
+    const removedKeys = new Set<string>()
+    for (const account of this.accounts) {
+      if (account.source === "file" && !freshByKey.has(account.stateKey)) {
+        removed++
+        removedKeys.add(account.stateKey)
+      }
+    }
+
+    if (removedKeys.size > 0) {
+      for (const [
+        bindingKey,
+        stateKey,
+      ] of this.conversationAccounts.entries()) {
+        if (removedKeys.has(stateKey)) {
+          this.conversationAccounts.delete(bindingKey)
+        }
+      }
+    }
+
+    this.accounts = nextAccounts
+    this.accountIndex =
+      this.accounts.length > 0 ? this.accountIndex % this.accounts.length : 0
     this.deduplicateAccountLabels()
-    this.persistAccountStates()
+
+    const totalChanges = added + updated + removed
+    if (totalChanges > 0) {
+      this.persistAccountStates()
+      this.logger.log(
+        `[Hot-reload] Kiro reconcile: +${added} ~${updated} -${removed}, total=${this.accounts.length}`
+      )
+    }
+    return totalChanges
   }
 
   /**
@@ -3464,7 +3601,6 @@ export class KiroService implements OnModuleInit {
 
   /**
    * Background token refresh loop — runs every 15 minutes.
-   * Mirrors Kiro-Go's `backgroundRefresh` goroutine.
    * Refreshes tokens proactively and persists them to disk so the next
    * bridge restart has fresh credentials.
    */
@@ -3493,26 +3629,7 @@ export class KiroService implements OnModuleInit {
         if (!needsRefresh) continue
 
         try {
-          const result = await refreshKiroToken({
-            authMethod: account.authMethod,
-            refreshToken: account.refreshToken,
-            clientId: account.clientId,
-            clientSecret: account.clientSecret,
-            region: account.region,
-            proxyUrl: account.proxyUrl,
-          })
-          account.accessToken = result.accessToken
-          account.refreshToken = result.refreshToken
-          account.expiresAt = result.expiresAt
-          if (result.profileArn) {
-            account.profileArn = result.profileArn
-          }
-          // Persist refreshed token to disk so next restart has fresh creds.
-          this.persistTokenToDisk(account)
-          this.mirrorLocalLoginsIfSelected(account)
-          this.logger.log(
-            `[Kiro] Background refresh OK: ${account.label || account.stateKey.slice(0, 12)} (expires=${new Date(result.expiresAt * 1000).toISOString()})`
-          )
+          await this.ensureFreshToken(account)
         } catch (error) {
           if (this.disableAccountIfPermanentAuthFailure(account, error)) {
             continue
@@ -3522,6 +3639,7 @@ export class KiroService implements OnModuleInit {
           )
         }
       }
+      await this.refreshModelCatalog()
     }
     setInterval(() => void loop(), INTERVAL_MS)
   }
@@ -3530,14 +3648,17 @@ export class KiroService implements OnModuleInit {
    * Write the refreshed token back to kiro-accounts.json so the next
    * bridge restart picks up fresh credentials.
    */
-  private persistTokenToDisk(account: KiroAccount): void {
+  private persistTokenToDisk(
+    account: KiroAccount,
+    previousCredentials?: { accessToken: string; refreshToken: string }
+  ): void {
     try {
       const entries = this.readAccountsFile()
       const idx = this.findMatchingEntryIndex(entries, {
         authMethod: account.authMethod,
         region: account.region,
-        refreshToken: account.refreshToken,
-        accessToken: account.accessToken,
+        refreshToken: previousCredentials?.refreshToken ?? account.refreshToken,
+        accessToken: previousCredentials?.accessToken ?? account.accessToken,
         clientId: account.clientId,
       })
       if (idx >= 0) {
@@ -3558,24 +3679,32 @@ export class KiroService implements OnModuleInit {
     }
   }
 
-  /** Fetch and cache the available model list from the Kiro API. */
+  async refreshModelCatalog(): Promise<void> {
+    const account = this.accounts.find((entry) => !isAccountDisabled(entry))
+    if (!account) return
+    try {
+      await this.ensureFreshToken(account)
+      await this.ensureProfileArn(account)
+      await this.refreshDiscoveredModels(account)
+    } catch (error) {
+      this.logger.warn(`Kiro model refresh failed: ${(error as Error).message}`)
+    }
+  }
+
+  /** Fetch and cache the official CLI management-plane model catalog. */
   private async refreshDiscoveredModels(account: KiroAccount): Promise<void> {
     try {
       const models = await listKiroAvailableModels({
         accessToken: account.accessToken,
-        machineId: account.machineId,
         proxyUrl: account.proxyUrl,
-        client: account.client,
         profileArn: account.profileArn,
+        region: account.region,
         tokenType: account.authMethod === "api_key" ? "API_KEY" : undefined,
       })
-      if (models.length > 0) {
-        this.discoveredModels = models
-        this.discoveredModelsFetchedAt = Date.now()
-        this.logger.log(
-          `  [Kiro] Discovered ${models.length} model(s): ${models.map((m) => m.modelId).join(", ")}`
-        )
-      }
+      this.discoveredModels = models
+      this.logger.log(
+        `  [Kiro] Discovered ${models.length} model(s): ${models.map((m) => m.modelId).join(", ")}`
+      )
     } catch (error) {
       this.logger.warn(
         `  [Kiro] Model discovery failed: ${(error as Error).message}`
@@ -3715,15 +3844,9 @@ export class KiroService implements OnModuleInit {
         token.registrationExpiresAt || existing?.registrationExpiresAt,
       profileArn: token.profileArn || existing?.profileArn,
       provider: token.provider || existing?.provider,
-      machineId: existing?.machineId,
       proxyUrl: existing?.proxyUrl,
       maxContextTokens: existing?.maxContextTokens,
       priority: existing?.priority,
-      preferredEndpoint: existing?.preferredEndpoint,
-      endpointFallback: existing?.endpointFallback,
-      kiroVersion: existing?.kiroVersion,
-      systemVersion: existing?.systemVersion,
-      nodeVersion: existing?.nodeVersion,
     }
     if (token.authMethod === "idc") {
       merged.clientId = token.clientId
@@ -3802,14 +3925,26 @@ export class KiroService implements OnModuleInit {
       const apiKey = typeof obj.kiroApiKey === "string" ? obj.kiroApiKey : ""
       const authMethodRaw =
         typeof obj.authMethod === "string" ? obj.authMethod : undefined
+      const provider =
+        typeof obj.provider === "string" ? obj.provider.trim() : undefined
+      const isSocial =
+        provider?.toLowerCase() === "google" ||
+        provider?.toLowerCase() === "github"
       const isApiKey =
         authMethodRaw === "api_key" ||
         authMethodRaw === "apikey" ||
         (apiKey && !access && !refresh)
       if (!isApiKey && !access && !refresh) return
       candidates.push({
-        label: typeof obj.label === "string" ? obj.label : undefined,
-        authMethod: isApiKey ? "api_key" : authMethodRaw,
+        label:
+          (typeof obj.label === "string" ? obj.label.trim() : "") ||
+          (typeof obj.email === "string" ? obj.email.trim() : undefined),
+        authMethod: isApiKey
+          ? "api_key"
+          : (authMethodRaw ?? (isSocial ? "social" : undefined)),
+        provider,
+        profileArn:
+          typeof obj.profileArn === "string" ? obj.profileArn : undefined,
         region: typeof obj.region === "string" ? obj.region : undefined,
         accessToken: access,
         refreshToken: refresh,
@@ -3885,6 +4020,11 @@ export class KiroService implements OnModuleInit {
         fallbackLabel,
       authMethod,
       region,
+      provider:
+        candidate.provider || (idx >= 0 ? entries[idx]!.provider : undefined),
+      profileArn:
+        candidate.profileArn ||
+        (idx >= 0 ? entries[idx]!.profileArn : undefined),
       accessToken: isApiKey
         ? undefined
         : access || (idx >= 0 ? entries[idx]!.accessToken : undefined),
@@ -3900,13 +4040,16 @@ export class KiroService implements OnModuleInit {
         ? undefined
         : candidate.expiresAt ||
           (idx >= 0 ? entries[idx]!.expiresAt : undefined),
-      clientId: isApiKey
-        ? undefined
-        : candidate.clientId || (idx >= 0 ? entries[idx]!.clientId : undefined),
-      clientSecret: isApiKey
-        ? undefined
-        : candidate.clientSecret ||
-          (idx >= 0 ? entries[idx]!.clientSecret : undefined),
+      clientId:
+        authMethod === "idc"
+          ? candidate.clientId ||
+            (idx >= 0 ? entries[idx]!.clientId : undefined)
+          : undefined,
+      clientSecret:
+        authMethod === "idc"
+          ? candidate.clientSecret ||
+            (idx >= 0 ? entries[idx]!.clientSecret : undefined)
+          : undefined,
       proxyUrl:
         candidate.proxyUrl || (idx >= 0 ? entries[idx]!.proxyUrl : undefined),
     }

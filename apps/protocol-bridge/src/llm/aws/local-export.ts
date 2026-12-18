@@ -20,13 +20,20 @@
  *       holding { clientId, clientSecret, expiresAt } so the IDE can refresh.
  */
 
+import * as childProcess from "child_process"
 import * as crypto from "crypto"
 import * as fs from "fs"
 import { createRequire } from "module"
 import * as os from "os"
 import * as path from "path"
+import { resolveKiroCliDataDbPath } from "../../shared/protocol-bridge-paths"
 
 const nodeRequire = createRequire(__filename)
+
+const SECURITY_BIN = "/usr/bin/security"
+const CLI_SOCIAL_KEY = "kirocli:social:token"
+// `odic` is the spelling used by Kiro CLI's persisted keys.
+const CLI_STALE_KEYS = ["kirocli:odic:token", "kirocli:external-idp:token"]
 
 export type KiroExportAuthMethod = "idc" | "social"
 
@@ -71,25 +78,6 @@ function getKiroSsoCacheDir(): string {
     return path.join(process.env.USERPROFILE || home, ".aws", "sso", "cache")
   }
   return path.join(home, ".aws", "sso", "cache")
-}
-
-function getKiroCliDataDir(): string {
-  const home = os.homedir()
-  switch (process.platform) {
-    case "win32": {
-      const base =
-        process.env.LOCALAPPDATA ||
-        process.env.APPDATA ||
-        path.join(home, "AppData", "Local")
-      return path.join(base, "kiro-cli")
-    }
-    case "darwin":
-      return path.join(home, "Library", "Application Support", "kiro-cli")
-    default: {
-      const xdg = process.env.XDG_DATA_HOME?.trim()
-      return path.join(xdg || path.join(home, ".local", "share"), "kiro-cli")
-    }
-  }
 }
 
 function getKiroProfilePaths(): string[] {
@@ -330,13 +318,79 @@ export function writeKiroIdeLogin(
   return { tokenPath, registrationPath, profilePath, backupPath }
 }
 
+function quoteSecurityArgument(value: string): string {
+  return `"${value.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`
+}
+
+function readKeychainSecret(key: string): string | undefined {
+  try {
+    return childProcess
+      .execFileSync(
+        SECURITY_BIN,
+        ["find-generic-password", "-s", key, "-a", "", "-w"],
+        { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 5_000 }
+      )
+      .trim()
+  } catch (error) {
+    if ((error as { status?: number }).status === 44) return undefined
+    throw new Error(`Kiro CLI Keychain access failed (${key})`)
+  }
+}
+
 /**
- * Write the Kiro CLI login database for the given credentials.
+ * Replace the CLI's Keychain credential, the store its background refresh
+ * reads from. The value goes over stdin so the tokens stay out of argv, and
+ * `security -i` exits 0 even when a command fails, hence the read-back.
+ */
+function writeKiroCliKeychain(tokenPayload: string): void {
+  const command = [
+    "add-generic-password -U",
+    `-s ${quoteSecurityArgument(CLI_SOCIAL_KEY)}`,
+    '-a ""',
+    `-w ${quoteSecurityArgument(tokenPayload)}`,
+  ].join(" ")
+  try {
+    childProcess.execFileSync(SECURITY_BIN, ["-i"], {
+      input: `${command}\n`,
+      encoding: "utf8",
+      stdio: ["pipe", "pipe", "pipe"],
+      timeout: 5_000,
+    })
+  } catch {
+    // Never include the command in errors: it carries the tokens.
+    throw new Error(`Kiro CLI Keychain access failed (${CLI_SOCIAL_KEY})`)
+  }
+  if (readKeychainSecret(CLI_SOCIAL_KEY) !== tokenPayload) {
+    throw new Error(`Kiro CLI Keychain write failed (${CLI_SOCIAL_KEY})`)
+  }
+
+  for (const key of CLI_STALE_KEYS) {
+    try {
+      childProcess.execFileSync(
+        SECURITY_BIN,
+        ["delete-generic-password", "-s", key, "-a", ""],
+        { stdio: ["ignore", "pipe", "pipe"], timeout: 5_000 }
+      )
+    } catch (error) {
+      if ((error as { status?: number }).status !== 44) {
+        throw new Error(`Kiro CLI Keychain access failed (${key})`)
+      }
+    }
+  }
+}
+
+/**
+ * Write the Kiro CLI login stores for the given credentials.
  *
  * Current Kiro CLI accepts the pool accounts as `kirocli:social:token`.
  * The chat/KAS path also reads `~/.aws/sso/cache/kiro-auth-token-cli.json`.
  * Writing only the SQLite row makes `whoami` switch while `/usage` can keep
  * reading the old free-account token, so both stores are updated together.
+ *
+ * macOS also keeps the token in Keychain. Leaving the previous account there
+ * lets its next background refresh overwrite the SQLite row, silently
+ * switching the CLI back, so Keychain is updated first and a failure there
+ * aborts before the other stores change.
  *
  * Writing the IdC-shaped `kirocli:odic:token` makes `whoami` look signed in,
  * but chat fails with an invalid/expired bearer token. Therefore this export
@@ -363,7 +417,7 @@ export function writeKiroCliLogin(
     )
   }
 
-  const dbPath = path.join(getKiroCliDataDir(), "data.sqlite3")
+  const dbPath = resolveKiroCliDataDbPath()
   if (!fs.existsSync(dbPath)) {
     throw new Error(
       "Cannot force Kiro CLI login: Kiro CLI data.sqlite3 was not found; run Kiro CLI once first"
@@ -384,6 +438,9 @@ export function writeKiroCliLogin(
     arn: profileArn,
     profile_name: "Social_Default_Profile",
   })
+  if (process.platform === "darwin") {
+    writeKiroCliKeychain(tokenPayload)
+  }
   const tokenPath = path.join(getKiroSsoCacheDir(), "kiro-auth-token-cli.json")
   fs.mkdirSync(path.dirname(tokenPath), { recursive: true })
   const tokenBackupPath = backupExistingFile(tokenPath)

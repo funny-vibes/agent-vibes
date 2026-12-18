@@ -23,7 +23,6 @@ import {
 } from "../../gen/aiserver/v1_pb"
 import {
   getCursorDisplayModel,
-  isWebGptModel,
   resolveCloudCodeModel,
   resolveModelThinkingCapability,
   type CursorDisplayModel,
@@ -402,11 +401,7 @@ function parseBracketCursorVariantString(modelId: string): {
 }
 
 function supportsCursorFastMode(model: CursorDisplayModel): boolean {
-  // Fast mode is the Codex priority service tier. A ChatGPT Web model is in
-  // the gpt family but never touches Codex, so offering the toggle would
-  // promise a tier that cannot exist — and, on the legacy picker path, mint
-  // `-fast` model ids that chatgpt.com's catalogue has never heard of.
-  return model.family === "gpt" && !isWebGptModel(model.name)
+  return model.family === "gpt"
 }
 
 function parseLegacyCursorVariantModelName(modelId: string): {
@@ -810,11 +805,7 @@ function resolveAvailableModelMode(model: CursorDisplayModel): {
   // thinking variants), fall back to the model's isThinking flag so that max
   // mode can still be enabled.
   const supportsThinkingOrIsThinking = supportsThinking || model.isThinking
-  // Max mode is Cursor's own lever — a bigger context window and a longer
-  // leash. Neither is something the ChatGPT Web transport can ask for, so a
-  // Max toggle on one of these models would be a switch wired to nothing.
-  const supportsCursorMaxMode =
-    supportsThinkingOrIsThinking && !isWebGptModel(modelName)
+  const supportsCursorMaxMode = supportsThinkingOrIsThinking
   const supportsFastMode = supportsCursorFastMode(model)
   const parameterDefinitions = [
     ...buildReasoningParameterDefinition(modelName),
@@ -831,26 +822,6 @@ function resolveAvailableModelMode(model: CursorDisplayModel): {
       supportsNonMaxMode: true,
       parameterDefinitions,
       variants: [],
-    }
-  }
-
-  if (!supportsCursorMaxMode && isWebGptModel(modelName)) {
-    return {
-      supportsThinking: supportsThinkingOrIsThinking,
-      supportsMaxMode: false,
-      supportsNonMaxMode: true,
-      parameterDefinitions,
-      variants: supportsThinking
-        ? buildReasoningVariants(model, effortValues, {
-            maxNamedModel: false,
-            supportsCursorMaxMode: false,
-            supportsCursorFastMode: supportsFastMode,
-            standardEffort,
-            defaultMaxEffort,
-          })
-        : buildSimpleThinkingVariants(model, {
-            supportsCursorMaxMode: false,
-          }),
     }
   }
 

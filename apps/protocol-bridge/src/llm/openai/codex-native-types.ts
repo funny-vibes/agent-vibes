@@ -90,6 +90,7 @@ interface CodexExecutionRequestBase {
   toolChoice?: string | Record<string, unknown>
   parallelToolCalls?: boolean
   clientMetadata?: Record<string, string>
+  textFormat?: Record<string, unknown>
   textVerbosity?: string
 }
 
@@ -322,7 +323,7 @@ export interface CodexRequest {
   include?: string[]
   previous_response_id?: string
   client_metadata?: Record<string, string>
-  text?: { verbosity: string }
+  text?: { verbosity?: string; format?: Record<string, unknown> }
   service_tier?: string
   prompt_cache_key?: string
   generate?: boolean

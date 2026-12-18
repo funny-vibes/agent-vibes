@@ -51,6 +51,8 @@ import {
   isSessionFileStateWithinLimit,
 } from "./file-state-limits"
 import { MessageStore, type PersistedMessage } from "./message-store.service"
+import type { CursorHistoryProjectedMessage } from "./cursor-history-projector"
+import type { CursorWireFrameRef } from "../tools/cursor-request-parser"
 import type { SubagentGraphBranch } from "./subagent-graph"
 import {
   SubagentBranchStore,
@@ -322,6 +324,79 @@ export class ContextStateService {
   ) {}
 
   // ── Record lifecycle ──────────────────────────────────────────
+
+  /** Import one typed trailing envelope atomically, retaining its tool edges. */
+  appendCursorTrailingHistory(
+    conversationId: string,
+    messages: readonly CursorHistoryProjectedMessage[],
+    wireFrameRef: CursorWireFrameRef
+  ): void {
+    if (!messages.length) return
+    const ctx = this.contextRecords.get(conversationId)
+    if (!ctx)
+      throw new Error(`Missing context for trailing history: ${conversationId}`)
+    const cid = ConversationId.of(conversationId)
+    let prepared: PreparedMountedGraphProjection | undefined
+    this.messageStore.runInTransaction(cid, (txn) => {
+      const accepted: PersistedMessage[] = []
+      for (const message of messages) {
+        for (const [index, block] of message.content.entries()) {
+          const opts = {
+            metadata: {
+              ...message.metadata,
+              placement: "trailing",
+              cursorWireFrame: { ...wireFrameRef },
+            },
+            blockOccurrence: index,
+          }
+          if (message.role === "assistant") {
+            if (block.type === "tool_result" || block.type === "cache_edits")
+              throw new Error("Invalid assistant trailing history block")
+            const appended = this.messageStore.appendAssistantBlock(
+              txn,
+              block,
+              opts
+            )
+            accepted.push(appended.message)
+            if (block.type === "tool_use") {
+              this.toolCallLedger.open(txn, {
+                toolUseId: block.id,
+                toolName: block.name,
+                origin: "cursor_history",
+                openMessageSeq: appended.seq,
+              })
+            }
+          } else if (block.type === "tool_result") {
+            if (
+              this.toolCallLedger
+                .listOpen(cid)
+                .find((entry) => entry.toolUseId === block.tool_use_id)
+                ?.origin === "runtime"
+            ) {
+              throw new Error(
+                "Trailing history cannot replace the native result of an active client execution"
+              )
+            }
+            accepted.push(
+              this.messageStore.appendToolResultBlock(txn, block, opts).message
+            )
+          } else {
+            accepted.push(
+              this.messageStore.appendUserMessage(txn, [block], opts).message
+            )
+          }
+        }
+      }
+      prepared = this.prepareMountedGraphProjection(
+        cid,
+        ctx,
+        createMainProjectionOwner(cid),
+        accepted.map(projectPersistedMessageToSessionMessage)
+      )
+    })
+    if (prepared) this.applyPreparedMountedGraphProjection(prepared)
+    this.sessionLifecycle.markSessionDirty(conversationId)
+  }
 
   /**
    * Get the context-state record for a conversation. Returns

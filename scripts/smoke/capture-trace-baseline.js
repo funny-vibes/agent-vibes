@@ -1067,7 +1067,11 @@ function buildCoverageResults(inventory, report, runId) {
     )
   }
   const unavailableServerUiUpdates = new Map([
-    ["promptSuggestion", "bridge has no next-prompt producer"],
+    [
+      "thinkingNote",
+      "encode-ready; no dedicated note producer beyond thinking deltas",
+    ],
+    ["voiceCallUtterance", "bridge has no voice-call utterance producer"],
     ["postRequestPrompt", "bridge has no post-request card producer"],
     ["activeBranchChange", "bridge has no branch-change event producer"],
     ["feedbackRequest", "bridge has no feedback-request producer"],

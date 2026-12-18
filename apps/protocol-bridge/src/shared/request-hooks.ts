@@ -1,7 +1,11 @@
 import { Logger } from "@nestjs/common"
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify"
 import * as fs from "fs"
-import { safeJsonStringify } from "../protocol/cursor/safe-json"
+import { safeJsonStringify } from "./safe-json"
+
+export interface RequestHooksOptions {
+  includeCursorLogging?: boolean
+}
 
 /**
  * Register request logging hooks for debugging.
@@ -9,15 +13,18 @@ import { safeJsonStringify } from "../protocol/cursor/safe-json"
  */
 export function registerRequestHooks(
   fastify: FastifyInstance,
-  logger: Logger
+  logger: Logger,
+  options?: RequestHooksOptions
 ): void {
+  const includeCursorLogging = options?.includeCursorLogging ?? true
+
   fastify.addHook(
     "onRequest",
     async (request: FastifyRequest, _reply: FastifyReply) => {
       const url = request.url || ""
       const ct = request.headers["content-type"] || ""
 
-      if (process.env.LOG_PROTO_TRAFFIC === "true") {
+      if (includeCursorLogging && process.env.LOG_PROTO_TRAFFIC === "true") {
         // Very noisy Cursor dashboard/analytics polling diagnostics. Keep this
         // behind an explicit flag instead of LOG_DEBUG.
         if (ct.includes("proto") || ct.includes("connect")) {
@@ -36,7 +43,7 @@ export function registerRequestHooks(
       }
 
       // Log Cursor gRPC requests (agent only)
-      if (url.includes("agent.v1")) {
+      if (includeCursorLogging && url.includes("agent.v1")) {
         logger.debug(
           `[Cursor gRPC] ${request.method} ${url} - Content-Type: ${request.headers["content-type"]}`
         )

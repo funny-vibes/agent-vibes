@@ -16,11 +16,11 @@ import * as fs from "fs"
 import * as os from "os"
 import * as path from "path"
 import { AppModule } from "./app.module"
-import { ForwardProxyServer } from "./forward-proxy"
+import type { ForwardProxyServer } from "./forward-proxy"
 import { ModelRouterService } from "./llm/shared/model-router.service"
-import { registerCursorOfficialPassthroughHook } from "./protocol/cursor/cursor-official-passthrough"
 import { rotateActiveLogFileIfNeeded } from "./shared/active-log-rotation"
 import { createBridgeLogStream } from "./shared/bridge-log-file"
+import { resolveRuntimeBridgeMode } from "./shared/bridge-mode"
 import { registerContentTypeParsers } from "./shared/content-type-parsers"
 import { registerRequestHooks } from "./shared/request-hooks"
 
@@ -219,16 +219,21 @@ async function bootstrap() {
         }
   )
 
+  const bridgeMode = resolveRuntimeBridgeMode()
+  const isGateway = bridgeMode === "gateway"
+
   // Get Fastify instance BEFORE creating NestJS app
   const fastifyInstance = fastifyAdapter.getInstance()
 
-  // Register custom content type parsers for gRPC/ConnectRPC BEFORE NestJS initialization
+  // Register custom content type parsers BEFORE NestJS initialization
   // This must be done before NestFactory.create() to avoid conflicts with NestJS default parsers
-  registerContentTypeParsers(fastifyInstance, logger)
+  registerContentTypeParsers(fastifyInstance, logger, {
+    includeCursorConnectRpc: !isGateway,
+  })
 
   // Create NestJS application
   const app = await NestFactory.create<NestFastifyApplication>(
-    AppModule,
+    AppModule.register(bridgeMode),
     fastifyAdapter,
     { logger: nestLogLevels }
   )
@@ -239,12 +244,30 @@ async function bootstrap() {
     origin: "*",
     methods: ["GET", "HEAD", "PUT", "PATCH", "POST", "DELETE", "OPTIONS"],
     allowedHeaders: "*",
+    exposedHeaders: [
+      "Location",
+      "Retry-After",
+      "X-Agent-Vibes-Provider",
+      "X-Agent-Vibes-Realtime-Protocol",
+      "X-Agent-Vibes-History-Policy",
+    ],
     credentials: false,
   })
 
   // Register request logging hooks
-  registerRequestHooks(fastifyInstance, logger)
-  registerCursorOfficialPassthroughHook(fastifyInstance, logger)
+  registerRequestHooks(fastifyInstance, logger, {
+    includeCursorLogging: !isGateway,
+  })
+  if (!isGateway) {
+    const { registerCursorOfficialPassthroughHook } =
+      require("./protocol/cursor/cursor-official-passthrough") as {
+        registerCursorOfficialPassthroughHook: (
+          fastify: typeof fastifyInstance,
+          log: Logger
+        ) => void
+      }
+    registerCursorOfficialPassthroughHook(fastifyInstance, logger)
+  }
 
   // Global validation pipe
   app.useGlobalPipes(
@@ -277,12 +300,34 @@ async function bootstrap() {
   })()
   if (!isSea) {
     const config = new DocumentBuilder()
-      .setTitle("Agent Vibes Proxy")
+      .setTitle("Agent Vibes Protocol Bridge API")
       .setDescription(
-        "Unified Claude Code API Proxy with Antigravity and Gemini WebSearch"
+        isGateway
+          ? "Multi-protocol AI gateway exposing OpenAI, Anthropic, Google Gemini, MCP, and operational control surfaces."
+          : "Multi-protocol AI gateway exposing OpenAI, Anthropic, Google Gemini, MCP, Cursor ConnectRPC, and operational control surfaces."
       )
       .setVersion("1.0")
       .addApiKey({ type: "apiKey", name: "x-api-key", in: "header" }, "api-key")
+      .addBearerAuth(
+        {
+          type: "http",
+          scheme: "bearer",
+          description: "PROXY_API_KEY via Authorization: Bearer <key>",
+        },
+        "bearer"
+      )
+      .addApiKey(
+        { type: "apiKey", name: "x-goog-api-key", in: "header" },
+        "google-api-key"
+      )
+      .addBearerAuth(
+        {
+          type: "http",
+          scheme: "bearer",
+          description: "MCP_API_KEY (separate from PROXY_API_KEY)",
+        },
+        "mcp-key"
+      )
       .build()
 
     const document = SwaggerModule.createDocument(app, config)
@@ -298,12 +343,15 @@ async function bootstrap() {
   // without requiring root on the remote machine.
   //
   // Disabled when:
+  //   • BRIDGE_MODE=gateway (unless FORWARD_PROXY_ENABLED=true explicitly)
   //   • FORWARD_PROXY_ENABLED=false
   //   • FORWARD_PROXY_PORT is set to "0"
-  // Defaults to 127.0.0.1:18080 (loopback only).
-  const forwardProxyEnabled =
-    process.env.FORWARD_PROXY_ENABLED !== "false" &&
-    process.env.FORWARD_PROXY_PORT !== "0"
+  // Defaults to 127.0.0.1:18080 (loopback only) in full mode.
+  const forwardProxyEnabled = isGateway
+    ? process.env.FORWARD_PROXY_ENABLED === "true" &&
+      process.env.FORWARD_PROXY_PORT !== "0"
+    : process.env.FORWARD_PROXY_ENABLED !== "false" &&
+      process.env.FORWARD_PROXY_PORT !== "0"
   let forwardProxy: ForwardProxyServer | null = null
   if (forwardProxyEnabled) {
     const forwardProxyPort = Number.parseInt(
@@ -312,7 +360,11 @@ async function bootstrap() {
     )
     if (Number.isFinite(forwardProxyPort) && forwardProxyPort > 0) {
       const bridgePortNumeric = Number.parseInt(String(port), 10) || 2026
-      forwardProxy = new ForwardProxyServer({
+      const { ForwardProxyServer: ForwardProxyServerCtor } =
+        require("./forward-proxy") as {
+          ForwardProxyServer: typeof ForwardProxyServer
+        }
+      forwardProxy = new ForwardProxyServerCtor({
         port: forwardProxyPort,
         bridgePort: bridgePortNumeric,
         bindHost: process.env.FORWARD_PROXY_BIND || "127.0.0.1",
@@ -416,9 +468,10 @@ ${sep}
 ${empty}
 ${line(`${c.green}▸${c.reset} Server    ${c.bold}${c.green}${serverUrl}${c.reset}`)}
 ${line(`${c.green}▸${c.reset} API Docs  ${c.bold}${c.green}${serverUrl}/docs${c.reset}`)}
+${line(`${c.green}▸${c.reset} Bridge    ${c.bold}${c.white}${isGateway ? "GATEWAY (API-only)" : "FULL (API + Cursor)"}${c.reset}`)}
 ${line(`${c.green}▸${c.reset} HTTP/2    ${c.bold}${c.white}${http2Status}${c.reset}`)}
 ${line(`${c.green}▸${c.reset} SSH proxy ${c.bold}${c.white}${forwardProxy ? `http://127.0.0.1:${process.env.FORWARD_PROXY_PORT || 18080}` : "DISABLED"}${c.reset}`)}
-${line(`${c.green}▸${c.reset} Mode      ${c.bold}${c.white}${isDebug ? "DEBUG (verbose + file log)" : "NORMAL (quiet)"}${c.reset}`)}
+${line(`${c.green}▸${c.reset} Log Mode  ${c.bold}${c.white}${isDebug ? "DEBUG (verbose + file log)" : "NORMAL (quiet)"}${c.reset}`)}
 ${empty}
 ${sep}
 ${line(`${c.yellow}${c.bold}Backends${c.reset}`)}
@@ -436,12 +489,8 @@ ${line(`${c.orange}${c.bold}API Endpoints${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1/messages ${c.dim}·· Anthropic API${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1/chat/completions ${c.dim}·· OpenAI Chat API${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1/responses ${c.dim}·· OpenAI Responses API${c.reset}`)}
-${line(`  ${c.purple}POST${c.reset} /v1/web-gpt/chat/completions ${c.dim}·· ChatGPT Web (web quota)${c.reset}`)}
-${line(`  ${c.purple}POST${c.reset} /v1/web-gpt/responses ${c.dim}·· ChatGPT Web (web quota)${c.reset}`)}
-${line(`  ${c.purple}GET ${c.reset} /v1/web-gpt/models ${c.dim}·· ChatGPT Web model list${c.reset}`)}
-${line(`  ${c.purple}POST${c.reset} /v1/realtime/calls ${c.dim}·· ChatGPT Web Live${c.reset}`)}
-${line(`  ${c.purple}GET ${c.reset} /v1/models   ${c.dim}·· List available models${c.reset}`)}
-${line(`  ${c.purple}POST${c.reset} /agent.v1.*  ${c.dim}·· Cursor gRPC endpoints${c.reset}`)}
+${line(`  ${c.purple}POST${c.reset} /v1/realtime/calls ${c.dim}·· Codex Realtime Voice${c.reset}`)}
+${line(`  ${c.purple}GET ${c.reset} /v1/models   ${c.dim}·· List available models${c.reset}`)}${isGateway ? "" : `\n${line(`  ${c.purple}POST${c.reset} /agent.v1.*  ${c.dim}·· Cursor gRPC endpoints${c.reset}`)}`}
 ${line(`  ${c.purple}GET ${c.reset} /health      ${c.dim}·· Health check${c.reset}`)}
 ${empty}
 ${c.blue}╚${"═".repeat(W)}╝${c.reset}

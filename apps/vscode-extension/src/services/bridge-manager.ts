@@ -89,7 +89,10 @@ export class BridgeManager extends EventEmitter {
       logger.info(
         `Found existing Bridge process (pid ${existingPid}), reconnecting...`
       )
-      const healthy = await this.waitForHealth(5000)
+      // Cold start blocks on account refresh before /health exists. The
+      // pack script hits this path with a bridge that is still booting;
+      // a short wait kills that process and makes `npm run pack` fail.
+      const healthy = await this.waitForHealth(STARTUP_HEALTH_TIMEOUT_MS)
       if (healthy && (await this.acceptsCurrentControlToken())) {
         this.setState("running")
         this.startHealthCheck()
@@ -97,10 +100,19 @@ export class BridgeManager extends EventEmitter {
         return
       } else {
         logger.warn(
-          `Existing Bridge (pid ${existingPid}) not usable, starting new instance...`
+          healthy
+            ? `Existing Bridge (pid ${existingPid}) rejected the agent-input control token, starting new instance...`
+            : `Existing Bridge (pid ${existingPid}) was not healthy after ${STARTUP_HEALTH_TIMEOUT_MS}ms, starting new instance...`
         )
         this.killPid(existingPid)
-        await this.waitForProcessExit(existingPid, STOP_GRACE_TIMEOUT_MS)
+        const stopped = await this.waitForProcessExit(
+          existingPid,
+          STOP_GRACE_TIMEOUT_MS
+        )
+        if (!stopped && this.isProcessAlive(existingPid)) {
+          this.killPid(existingPid, "SIGKILL")
+          await this.waitForProcessExit(existingPid, STOP_FORCE_TIMEOUT_MS)
+        }
       }
     }
 
@@ -161,14 +173,6 @@ export class BridgeManager extends EventEmitter {
       // editor implements, executed by the editor.
       if (this.config.mcpRelayUrl) {
         env.MCP_RELAY_URL = this.config.mcpRelayUrl
-      }
-
-      // ChatGPT Web as a Cursor backend. MCP_API_KEY is shared with the relay
-      // above: the relay requires the same secret of the agent attaching and
-      // of any MCP client calling in, so one value avoids a deployment where
-      // the agent connects but the connector is turned away.
-      if (this.config.chatGptWebConnectorId) {
-        env.CHATGPT_WEB_CONNECTOR_ID = this.config.chatGptWebConnectorId
       }
       if (this.config.mcpApiKey) {
         env.MCP_API_KEY = this.config.mcpApiKey

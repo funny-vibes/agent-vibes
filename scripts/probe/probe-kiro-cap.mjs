@@ -4,19 +4,16 @@
  * =========================
  *
  * Single-purpose, one-shot probe: discover the empirical wire-level cap
- * at which Kiro / CodeWhisperer rejects requests with the structured
- * error `reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD"`. The bridge code
- * treats 155K as the empirical ceiling but no in-tree evidence supports
- * that exact number — this script collects the evidence directly.
+ * at which the Kiro CLI V2 runtime rejects requests with the structured
+ * error `reason: "CONTENT_LENGTH_EXCEEDS_THRESHOLD"`. Results apply to
+ * this diagnostic payload and model, not every Kiro transport.
  *
  * Method:
  *   - Read accounts from /Users/recronin/.agent-vibes/data/kiro-accounts.json
  *     and pick the first usable api_key entry.
- *   - Mirror the wire shape of `kiro.service.executeStream` exactly
- *     (headers + payload + endpoint), then send a request whose
- *     userInputMessage.content is padded to a target token count using
- *     a 1 char ≈ 1 token approximation (single-byte ASCII, no whitespace
- *     compaction).
+ *   - Use the CLI V2 runtime endpoint and shared header builder, then
+ *     pad userInputMessage.content using a rough 4 ASCII chars/token
+ *     approximation. This does not measure the upstream token count.
  *   - Probe two scenarios:
  *       (A) PURE  — content padding only, no tools, no history.
  *       (B) TOOLED — same content padding plus a realistic tool array
@@ -32,23 +29,23 @@
  * bridge's classifier.
  *
  * Usage:
- *   node scripts/probe/probe-kiro-cap.mjs [--low=80000] [--high=220000]
+ *   node --import tsx scripts/probe/probe-kiro-cap.mjs [--low=80000] [--high=220000]
  *     [--scenario=both|pure|tooled] [--quick]
  */
 
-import { createHash, randomUUID } from "node:crypto"
+import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { release } from "node:os"
 import { argv } from "node:process"
+import kiroHeaders from "../../apps/protocol-bridge/src/llm/aws/headers.ts"
+
+const { buildKiroCliHeaders } = kiroHeaders
 
 // ── config ──────────────────────────────────────────────────────────────
 
 const ACCOUNTS_PATH = "/Users/recronin/.agent-vibes/data/kiro-accounts.json"
-const ENDPOINT = "https://q.us-east-1.amazonaws.com/generateAssistantResponse"
 const MODEL_ID_WIRE = "claude-opus-4.7"
 // Stop binary search once the gap between known-pass and known-fail is
-// this tight (in tokens). 1K resolution is plenty for the question
-// "is the cap actually ~155K, ~166K, or ~200K?".
+// this tight (in locally estimated tokens).
 const RESOLUTION = 1_000
 const REQUEST_TIMEOUT_MS = 60_000
 
@@ -68,48 +65,21 @@ function loadFirstApiKeyAccount() {
     return {
       label: a.label || "(unnamed)",
       apiKey: a.kiroApiKey,
-      region: a.region || "us-east-1",
+      endpoint: `https://runtime.${a.region || "us-east-1"}.kiro.dev/`,
     }
   }
   throw new Error(`No usable api_key account in ${ACCOUNTS_PATH}`)
 }
 
-function deriveMachineId(apiKey) {
-  // Mirror kiro.service.ts: machineId defaults to md5(stateKeyMaterial).
-  // Using the api key alone is fine — the upstream only cares that the
-  // machineId is a stable, opaque hex string.
-  return createHash("md5").update(apiKey).digest("hex")
-}
+// ── header construction (shared with the CLI runtime transport) ──────────
 
-// ── header construction (mirrors headers.ts + kiro.service.ts) ──────────
-
-function buildStreamingHeaders({ apiKey, machineId, host }) {
-  const sdkVersion = "1.0.39"
-  const kiroVersion = "0.12.200"
-  const nodeVersion = "22.22.0"
-  const systemVersion =
-    process.platform === "darwin"
-      ? `darwin#${release() || "24.6.0"}`
-      : process.platform === "win32"
-        ? `win32#${release() || "10.0.22631"}`
-        : `linux#${release() || "6.6.87"}`
-  const userAgent =
-    `aws-sdk-js/${sdkVersion} ua/2.1 ` +
-    `os/${systemVersion} lang/js md/nodejs#${nodeVersion} ` +
-    `api/codewhispererstreaming#${sdkVersion} m/N ` +
-    `KiroIDE-${kiroVersion}-${machineId}`
-  const amzUserAgent = `aws-sdk-js/${sdkVersion} KiroIDE-${kiroVersion}-${machineId}`
-
+function buildStreamingHeaders({ apiKey }) {
   return {
-    "Content-Type": "application/json",
+    ...buildKiroCliHeaders(),
+    "Content-Type": "application/x-amz-json-1.0",
+    "X-Amz-Target":
+      "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
     Accept: "*/*",
-    "x-amzn-kiro-agent-mode": "vibe",
-    "x-amzn-codewhisperer-optout": "true",
-    "amz-sdk-request": "attempt=1; max=3",
-    "amz-sdk-invocation-id": randomUUID(),
-    "user-agent": userAgent,
-    "x-amz-user-agent": amzUserAgent,
-    host: host,
     tokentype: "API_KEY",
     Authorization: `Bearer ${apiKey}`,
   }
@@ -195,7 +165,7 @@ function buildPayload({ targetTokens, withTools }) {
   const userInputMessage = {
     content,
     modelId: MODEL_ID_WIRE,
-    origin: "AI_EDITOR",
+    origin: "KIRO_CLI",
   }
   if (withTools) {
     userInputMessage.userInputMessageContext = { tools: buildToolsArray() }
@@ -214,13 +184,10 @@ function buildPayload({ targetTokens, withTools }) {
 
 // ── single probe ────────────────────────────────────────────────────────
 
-async function probeOnce({ account, machineId, targetTokens, withTools }) {
-  const url = ENDPOINT
-  const host = new URL(url).host
+async function probeOnce({ account, targetTokens, withTools }) {
+  const url = account.endpoint
   const headers = buildStreamingHeaders({
     apiKey: account.apiKey,
-    machineId,
-    host,
   })
   const payload = buildPayload({ targetTokens, withTools })
   const body = JSON.stringify(payload)
@@ -283,14 +250,7 @@ async function probeOnce({ account, machineId, targetTokens, withTools }) {
 
 // ── binary search ───────────────────────────────────────────────────────
 
-async function searchThreshold({
-  account,
-  machineId,
-  low,
-  high,
-  withTools,
-  label,
-}) {
+async function searchThreshold({ account, low, high, withTools, label }) {
   console.error(`\n[${label}] binary search bracket ${low} .. ${high} tokens`)
   const transcript = []
 
@@ -298,7 +258,6 @@ async function searchThreshold({
   //    bracket and we expand once.
   let highResult = await probeOnce({
     account,
-    machineId,
     targetTokens: high,
     withTools,
   })
@@ -324,7 +283,6 @@ async function searchThreshold({
     high = expanded
     highResult = await probeOnce({
       account,
-      machineId,
       targetTokens: high,
       withTools,
     })
@@ -338,7 +296,6 @@ async function searchThreshold({
   // 2) Confirm the low end passes. If it fails, contract once.
   let lowResult = await probeOnce({
     account,
-    machineId,
     targetTokens: low,
     withTools,
   })
@@ -364,7 +321,6 @@ async function searchThreshold({
     low = contracted
     lowResult = await probeOnce({
       account,
-      machineId,
       targetTokens: low,
       withTools,
     })
@@ -382,7 +338,6 @@ async function searchThreshold({
     const mid = Math.floor((pass + fail) / 2)
     const r = await probeOnce({
       account,
-      machineId,
       targetTokens: mid,
       withTools,
     })
@@ -436,11 +391,10 @@ function parseArgs() {
 async function main() {
   const args = parseArgs()
   const account = loadFirstApiKeyAccount()
-  const machineId = deriveMachineId(account.apiKey)
   console.error(
     `[probe] using account "${account.label}" (apiKey=${account.apiKey.slice(0, 8)}…)`
   )
-  console.error(`[probe] endpoint: ${ENDPOINT}`)
+  console.error(`[probe] endpoint: ${account.endpoint}`)
   console.error(`[probe] model: ${MODEL_ID_WIRE}`)
   console.error(`[probe] resolution: ${RESOLUTION} tokens`)
   console.error(`[probe] request timeout: ${REQUEST_TIMEOUT_MS}ms`)
@@ -449,7 +403,6 @@ async function main() {
   if (args.scenario === "pure" || args.scenario === "both") {
     const r = await searchThreshold({
       account,
-      machineId,
       low: args.low,
       high: args.high,
       withTools: false,
@@ -460,7 +413,6 @@ async function main() {
   if (args.scenario === "tooled" || args.scenario === "both") {
     const r = await searchThreshold({
       account,
-      machineId,
       low: args.low,
       high: args.high,
       withTools: true,
@@ -485,7 +437,7 @@ async function main() {
   process.stdout.write(
     JSON.stringify(
       {
-        endpoint: ENDPOINT,
+        endpoint: account.endpoint,
         model: MODEL_ID_WIRE,
         accountLabel: account.label,
         resolution: RESOLUTION,

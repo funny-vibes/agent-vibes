@@ -63,6 +63,15 @@ const GOOGLE_TYPE_TO_FILE = {
   "google.protobuf.NullValue": "google/protobuf/value.proto",
   "google.protobuf.Any": "google/protobuf/any.proto",
   "google.protobuf.FieldMask": "google/protobuf/field_mask.proto",
+  "google.protobuf.DoubleValue": "google/protobuf/wrappers.proto",
+  "google.protobuf.FloatValue": "google/protobuf/wrappers.proto",
+  "google.protobuf.Int64Value": "google/protobuf/wrappers.proto",
+  "google.protobuf.UInt64Value": "google/protobuf/wrappers.proto",
+  "google.protobuf.Int32Value": "google/protobuf/wrappers.proto",
+  "google.protobuf.UInt32Value": "google/protobuf/wrappers.proto",
+  "google.protobuf.BoolValue": "google/protobuf/wrappers.proto",
+  "google.protobuf.StringValue": "google/protobuf/wrappers.proto",
+  "google.protobuf.BytesValue": "google/protobuf/wrappers.proto",
   "google.protobuf.Mixin": "google/protobuf/api.proto",
   "google.protobuf.FileDescriptorProto": "google/protobuf/descriptor.proto",
   "google.protobuf.DescriptorProto": "google/protobuf/descriptor.proto",
@@ -85,6 +94,7 @@ const GOOGLE_STUBS = {
   "google/protobuf/struct.proto": `syntax = "proto3";\npackage google.protobuf;\nimport "google/protobuf/value.proto";\n// Struct is defined in value.proto to avoid circular import\n`,
   "google/protobuf/any.proto": `syntax = "proto3";\npackage google.protobuf;\nmessage Any {\n  string type_url = 1;\n  bytes value = 2;\n}\n`,
   "google/protobuf/field_mask.proto": `syntax = "proto3";\npackage google.protobuf;\nmessage FieldMask {\n  repeated string paths = 1;\n}\n`,
+  "google/protobuf/wrappers.proto": `syntax = "proto3";\npackage google.protobuf;\nmessage DoubleValue { double value = 1; }\nmessage FloatValue { float value = 1; }\nmessage Int64Value { int64 value = 1; }\nmessage UInt64Value { uint64 value = 1; }\nmessage Int32Value { int32 value = 1; }\nmessage UInt32Value { uint32 value = 1; }\nmessage BoolValue { bool value = 1; }\nmessage StringValue { string value = 1; }\nmessage BytesValue { bytes value = 1; }\n`,
   "google/protobuf/api.proto": `syntax = "proto3";\npackage google.protobuf;\nmessage Mixin {\n  string name = 1;\n  string root = 2;\n}\n`,
   "google/protobuf/descriptor.proto": `syntax = "proto3";
 package google.protobuf;

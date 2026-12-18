@@ -1,3 +1,7 @@
+import { OpenaiCompatModule } from "../../llm/openai/openai-compat.module"
+import { AudioController } from "./audio.controller"
+import { FileAudioService } from "../../llm/openai/file-audio.service"
+import { RealtimeCallStore } from "./realtime-call-store"
 import { ModelModule } from "../../llm/shared/model.module"
 import { CodexResponsesService } from "./codex-responses.service"
 import { Module } from "@nestjs/common"
@@ -7,7 +11,6 @@ import { RequiredApiKeyGuard } from "../../shared/required-api-key.guard"
 import { AnthropicModule } from "../anthropic/anthropic.module"
 import { ChatCompletionsController } from "./chat-completions.controller"
 import { ChatCompletionsService } from "./chat-completions.service"
-import { ChatGptWebProtocolService } from "./chatgpt-web.service"
 import { ImageJobStore } from "./image-job-store"
 import { ImagesController } from "./images.controller"
 import { RealtimeController } from "./realtime.controller"
@@ -21,17 +24,25 @@ import { RealtimeController } from "./realtime.controller"
  * translation lives here.
  */
 @Module({
-  imports: [AnthropicModule, CodexModule, ImageGenerationModule, ModelModule],
+  imports: [
+    AnthropicModule,
+    CodexModule,
+    OpenaiCompatModule,
+    ImageGenerationModule,
+    ModelModule,
+  ],
   controllers: [
+    AudioController,
     ChatCompletionsController,
     ImagesController,
     RealtimeController,
   ],
   providers: [
+    FileAudioService,
     ChatCompletionsService,
-    ChatGptWebProtocolService,
     CodexResponsesService,
     ImageJobStore,
+    RealtimeCallStore,
     RequiredApiKeyGuard,
   ],
 })

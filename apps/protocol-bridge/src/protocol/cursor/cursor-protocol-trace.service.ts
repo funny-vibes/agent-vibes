@@ -184,8 +184,10 @@ const NON_FAILURE_TOOL_RESULT_CASES = new Set([
   "async",
   "registered",
   "needsConfirmation",
+  "read",
   "complete",
   "stillRunning",
+  "uploaded",
 ])
 
 const FAILURE_TOOL_RESULT_CASES = new Set([
@@ -351,7 +353,9 @@ const INTERACTION_UPDATE_EXTRA_KEYS: Record<string, readonly string[]> = {
     "isFinal",
   ],
   userMessageAppended: ["messageId", "callId"],
-  promptSuggestion: ["suggestionId", "modelCallId"],
+  thinkingNote: ["noteId", "modelCallId"],
+  voiceCallUtterance: ["utteranceId", "modelCallId"],
+  modelCallCompleted: ["modelCallId", "status"],
   postRequestPrompt: ["promptId", "modelCallId"],
   activeBranchChange: ["branchId", "branchName", "modelCallId"],
   feedbackRequest: ["requestId", "modelCallId", "kind"],

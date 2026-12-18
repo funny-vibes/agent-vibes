@@ -1,3 +1,7 @@
+import {
+  parseCodexRateLimitHeaders,
+  type CodexRateLimitHeaderWindows,
+} from "./codex-rate-limit-headers"
 import { readCodexResponseOutcome } from "./codex-response-outcome"
 /**
  * Codex WebSocket Transport Service
@@ -67,6 +71,8 @@ export interface CodexWebSocketConnectionMetadata {
   modelsEtag?: string
   serverModel?: string
   reasoningIncluded: boolean
+  quota?: CodexRateLimitHeaderWindows
+  quotaObservedAt?: number
 }
 
 export interface CodexWebSocketError {
@@ -274,6 +280,13 @@ export class CodexWebSocketService implements OnModuleDestroy {
         headers,
         "x-reasoning-included"
       ),
+    }
+    const quota = parseCodexRateLimitHeaders({
+      get: (name) => this.readUpgradeHeader(headers, name) || null,
+    })
+    if (quota.primary || quota.secondary) {
+      metadata.quota = quota
+      metadata.quotaObservedAt = Date.now()
     }
     ;(ws as WebSocketWithCodexMetadata).__codexMetadata = metadata
     this.logger.debug(
@@ -1134,15 +1147,6 @@ export class CodexWebSocketService implements OnModuleDestroy {
     this.logger.log(
       `WebSocket session closed: ${exactSessionId} reason=${reason}`
     )
-  }
-
-  /**
-   * Close all sessions.
-   */
-  closeAllSessions(): void {
-    for (const [id] of this.sessions) {
-      this.closeSession(id, "close_all_sessions")
-    }
   }
 
   /**

@@ -19,6 +19,7 @@ const LOCAL_CURSOR_RPC_PATHS = new Set<string>([
   "agent.v1.AgentService/UploadConversationBlobs",
   "agent.v1.AgentService/GetUsableModels",
   "agent.v1.AgentService/GetAllowedModelIntents",
+  "agent.v1.AgentService/WarmUp",
   "agent.v1.AgentService/GetNewChatNudgeLegacyModelPicker",
   "agent.v1.AgentService/GetNewChatNudgeParameterizedModelPicker",
   "aiserver.v1.AiService/RunGenerateImage",

@@ -74,8 +74,6 @@ export type ResolvedSubagentOverride =
       maxMode: boolean
       /** True when Cursor flagged the model as a built-in. */
       builtInModel: boolean
-      /** True when modelId is a serialised variant string ("model::variant"). */
-      isVariantStringRepresentation: boolean
     }
 
 /**
@@ -162,8 +160,6 @@ function projectOverride(
         modelId,
         maxMode: requested?.maxMode === true,
         builtInModel: requested?.builtInModel === true,
-        isVariantStringRepresentation:
-          requested?.isVariantStringRepresentation === true,
       }
     }
     default: {

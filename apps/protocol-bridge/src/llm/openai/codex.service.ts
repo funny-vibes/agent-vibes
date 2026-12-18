@@ -1,3 +1,11 @@
+import {
+  CodexUsageCache,
+  CODEX_USAGE_POLL_MS,
+  CODEX_USAGE_URL,
+  readCodexUsageJson,
+} from "./codex-usage-cache"
+import { getEffectiveCodexRateLimitSnapshot } from "./codex-rate-limit-policy"
+import { aggregateCodexRoutingAvailability } from "./codex-routing-availability"
 import { readCodexResponseEvents } from "./codex-sse-reader"
 import { CodexModelCatalogCache } from "./codex-model-catalog-cache"
 import {
@@ -115,11 +123,13 @@ import {
 } from "./codex-header-utils"
 import {
   createCodexApiErrorFromBody,
+  DEACTIVATED_WORKSPACE,
   resolveCodexHttpErrorResponse,
 } from "./codex-api-error-response"
 import {
   formatCodexRateLimitWindow,
   parseCodexRateLimitHeaders,
+  parseCodexRateLimitEvent,
 } from "./codex-rate-limit-headers"
 import {
   isCodexImageLimitId,
@@ -216,11 +226,10 @@ import {
 } from "./codex-turn-metadata"
 import { isCodexRefreshTokenInvalidationMessage } from "./codex-token-refresh-policy"
 import {
-  CHATGPT_WEB_REALTIME_POOL_MODEL,
   CODEX_VOICE_POOL_MODEL,
   type CodexRealtimeAccountLease,
   type CodexVoiceAccountLease,
-  resolveChatGptWebDeviceId,
+  type CodexAudioAccountLease,
 } from "./codex-realtime-account"
 import {
   isCodexStaleResponseIdError,
@@ -407,6 +416,12 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
    */
   private readonly turnContexts: CodexTurnContextManager
 
+  private readonly usageCache = new CodexUsageCache()
+  private usagePollTimer?: ReturnType<typeof setInterval>
+  private usagePollRunning = false
+  private readonly usagePollAbort = new AbortController()
+  private readonly capturedQuotaConnections = new WeakSet<WebSocket>()
+
   private rateLimitProbePromise: Promise<number> | null = null
   private activeLiveRequests = 0
   private activeRateLimitProbeAbortController: AbortController | null = null
@@ -444,7 +459,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     )
   }
 
-  async onModuleInit() {
+  onModuleInit() {
     const envApiKey = this.configService.get<string>("CODEX_API_KEY", "").trim()
     const envAccessToken = this.configService
       .get<string>("CODEX_ACCESS_TOKEN", "")
@@ -573,7 +588,58 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
 
     // 5. 恢复持久化的 disabled 状态，避免重启后再次用失效账号做 warmup 导致无意义 401
     this.restorePersistedAccountStates()
-    await this.refreshModelCatalogs()
+    // Token refresh and the catalog fetch must not block app.listen().
+    // Pack's health check and the extension's reconnect both give up on a
+    // process that stays silent through those round-trips.
+    void this.refreshModelCatalogs()
+    void this.refreshUsageCache()
+    this.usagePollTimer = setInterval(() => {
+      void this.refreshUsageCache()
+    }, CODEX_USAGE_POLL_MS)
+    this.usagePollTimer.unref()
+  }
+
+  onModuleDestroy() {
+    if (this.usagePollTimer) clearInterval(this.usagePollTimer)
+    this.usagePollAbort.abort()
+  }
+
+  /** Non-generation GET only. Never called by the cached availability route. */
+  private async refreshUsageCache(): Promise<void> {
+    if (this.usagePollRunning || this.usagePollAbort.signal.aborted) return
+    this.usagePollRunning = true
+    try {
+      for (const slot of this.accounts) {
+        if (this.usagePollAbort.signal.aborted) break
+        if (isAccountDisabled(slot) || slot.apiKey) continue
+        // Use current credentials only. Existing request/catalog paths own refresh.
+        const token = slot.accessToken || slot.tokenData?.accessToken
+        await this.usageCache.poll(slot, slot.baseUrl, token, async () => {
+          const headers: Record<string, string> = {
+            Authorization: `Bearer ${token}`,
+            Accept: "application/json",
+          }
+          const accountId = this.getSlotAccountId(slot)
+          if (accountId) headers["ChatGPT-Account-Id"] = accountId
+          const options: RequestInit & { dispatcher?: unknown } = {
+            method: "GET",
+            headers,
+            redirect: "error",
+            signal: AbortSignal.any([
+              AbortSignal.timeout(10_000),
+              this.usagePollAbort.signal,
+            ]),
+          }
+          const dispatcher = this.buildProxyDispatcher(slot)
+          if (dispatcher) options.dispatcher = dispatcher
+          const response = await fetch(CODEX_USAGE_URL, options)
+          if (!response.ok) await response.body?.cancel()
+          return { ok: response.ok, json: () => readCodexUsageJson(response) }
+        })
+      }
+    } finally {
+      this.usagePollRunning = false
+    }
   }
 
   /**
@@ -583,25 +649,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     return this.accounts.length > 0
   }
 
-  getChatGptWebRealtimeAccountCount(): number {
-    return this.accounts.filter((slot) => this.hasChatGptWebCredential(slot))
+  getCodexVoiceAccountCount(): number {
+    return this.accounts.filter((slot) => this.hasCodexOAuthCredential(slot))
       .length
-  }
-
-  /**
-   * Lease one OAuth account for a ChatGPT Web SDP handshake. The lease uses
-   * the same round-robin cursor, refresh serialization, proxy metadata and
-   * cooldown state as ordinary Codex traffic.
-   */
-  async acquireChatGptWebRealtimeAccount(
-    excludedAccountKeys: ReadonlySet<string> = new Set()
-  ): Promise<CodexRealtimeAccountLease | null> {
-    const leased = await this.leaseRealtimeSlot(
-      CHATGPT_WEB_REALTIME_POOL_MODEL,
-      "ChatGPT Web Realtime",
-      excludedAccountKeys
-    )
-    return leased?.lease ?? null
   }
 
   /**
@@ -639,6 +689,38 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     }
   }
 
+  /** File audio is separate from GPT-Live account cooldowns. */
+  async acquireCodexAudioAccount(
+    model: string,
+    endpoint: "audio/transcriptions" | "audio/speech"
+  ): Promise<CodexAudioAccountLease | null> {
+    const leased = await this.leaseRealtimeSlot(
+      `codex-audio:${model}`,
+      "Codex file audio",
+      new Set()
+    )
+    if (!leased) return null
+    const { slot, lease } = leased
+    return {
+      ...lease,
+      endpoint: this.buildUrl(slot, endpoint),
+      headers: (accessToken) =>
+        buildCodexNonTurnHttpHeaders({
+          token: accessToken,
+          isApiKey: false,
+          identity: {
+            version: this.identity.version(),
+            userAgent: this.identity.userAgent(),
+            originator: this.identity.originator(),
+          },
+          accountId: this.getSlotAccountId(slot),
+          workspaceId: slot.workspaceId,
+          accept: "application/json",
+        }),
+      dispatcher: this.buildProxyDispatcher(slot),
+    }
+  }
+
   private async leaseRealtimeSlot(
     poolModel: string,
     purpose: string,
@@ -658,7 +740,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
           const key = this.getSlotStickyKey(candidate)
           return (
             !attempted.has(key) &&
-            this.hasChatGptWebCredential(candidate) &&
+            this.hasCodexOAuthCredential(candidate) &&
             isAccountAvailableForModel(candidate, poolModel, now)
           )
         },
@@ -668,7 +750,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       inspected++
       const accountKey = this.getSlotStickyKey(slot)
       attempted.add(accountKey)
-      const accessToken = await this.getChatGptWebAccessToken(slot)
+      const accessToken = await this.getCodexOAuthAccessToken(slot)
       if (!accessToken) {
         markAccountCooldown(
           slot,
@@ -687,7 +769,6 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
           accountKey,
           label: this.getAccountLabel(slot),
           accessToken,
-          deviceId: resolveChatGptWebDeviceId(slot.deviceId, accountKey),
           proxyUrl: slot.proxyUrl?.trim() || undefined,
           refreshAccessToken: (reason) =>
             this.tryRefreshSlotToken(slot, reason, {
@@ -811,6 +892,83 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     }
 
     return added
+  }
+
+  /** Cached-only, stateless pool hint. Never probes, refreshes or selects a slot. */
+  getRoutingAvailability(models: readonly string[]) {
+    const now = Date.now()
+    const diagnosticCounts: Record<string, number> = {}
+    for (const slot of this.accounts) {
+      const diagnostic = this.usageCache.get(slot)?.diagnostic || "not_polled"
+      diagnosticCounts[diagnostic] = (diagnosticCounts[diagnostic] || 0) + 1
+    }
+    const account = aggregateCodexRoutingAvailability(
+      "account",
+      this.accounts.map((slot) => {
+        const ordinary = this.usageCache.get(slot)?.snapshot?.ordinary
+        return {
+          eligible:
+            !isAccountDisabled(slot) &&
+            !slot.apiKey &&
+            !!(slot.accessToken || slot.tokenData?.accessToken),
+          cooldownUntil: slot.cooldownUntil,
+          snapshot: null,
+          ...(ordinary
+            ? { usage: { bucket: ordinary, scope: "account" as const } }
+            : {}),
+        }
+      }),
+      now
+    )
+    const { model: _model, ...accountUsage } = account
+    return {
+      schemaVersion: 1 as const,
+      observedAt: new Date(now).toISOString(),
+      accountUsage,
+      diagnostics: { usagePoll: diagnosticCounts },
+      models: models.map((model) => {
+        const result = aggregateCodexRoutingAvailability(
+          model,
+          this.accounts.map((slot) => {
+            const snapshot = getEffectiveCodexRateLimitSnapshot(
+              slot.rateLimitSnapshots.get(model)
+            )
+            const usage = this.usageCache.get(slot)?.snapshot
+            const exact = usage?.models[model]
+            return {
+              eligible:
+                !isAccountDisabled(slot) &&
+                !!(
+                  slot.apiKey ||
+                  slot.accessToken ||
+                  slot.refreshToken ||
+                  slot.tokenData?.accessToken
+                ) &&
+                this.isModelSupportedBySlot(slot, model),
+              cooldownUntil: Math.max(
+                slot.cooldownUntil,
+                slot.modelStates.get(model)?.cooldownUntil || 0
+              ),
+              snapshot,
+              ...(exact
+                ? { usage: { bucket: exact, scope: "model" as const } }
+                : {}),
+            }
+          }),
+          now
+        )
+        if (
+          result.state === "unknown" &&
+          accountUsage.state === "available" &&
+          !this.accounts.some(
+            (slot) => this.usageCache.get(slot)?.snapshot?.models[model]
+          )
+        ) {
+          result.reason = "model_specific_usage_not_provided"
+        }
+        return result
+      }),
+    }
   }
 
   getPoolStatus(): BackendPoolStatus {
@@ -1435,24 +1593,6 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       `[Codex][TurnContext] Staged response_id=${responseId} ` +
         `for conversation=${conversationId}; items_added=${itemsAdded.length}`
     )
-  }
-
-  /**
-   * Clear response state in the turn context when the transcript baseline is
-   * no longer safe for incremental append.
-   */
-  private resetTurnContextResponseState(
-    conversationId: string,
-    reason?: string
-  ): void {
-    const previousResponseId =
-      this.turnContexts.resetResponseState(conversationId)
-    if (previousResponseId && reason) {
-      this.logger.debug(
-        `[Codex][TurnContext] ${reason} for ${conversationId}, ` +
-          `discarding stale previous_response_id=${previousResponseId}`
-      )
-    }
   }
 
   /**
@@ -2199,7 +2339,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     return slot.accessToken || ""
   }
 
-  private hasChatGptWebCredential(slot: CodexAccountSlot): boolean {
+  private hasCodexOAuthCredential(slot: CodexAccountSlot): boolean {
     return !!(
       slot.tokenData?.accessToken ||
       slot.tokenData?.refreshToken ||
@@ -2208,7 +2348,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     )
   }
 
-  private async getChatGptWebAccessToken(
+  private async getCodexOAuthAccessToken(
     slot: CodexAccountSlot
   ): Promise<string> {
     if (slot.tokenData) {
@@ -2903,6 +3043,22 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     if (isProviderAttemptRetryableError(error)) {
       return error
     }
+    // Only a terminal workspace rejection reaches here after transport handling.
+    // Keep other payment errors visible without changing account eligibility.
+    if (
+      slot &&
+      !this.isApiKeyMode(slot) &&
+      error instanceof CodexApiError &&
+      error.getStatus() === 402 &&
+      error.providerCode === DEACTIVATED_WORKSPACE
+    ) {
+      disableAccount(slot, error.providerCode, {
+        statusCode: error.getStatus(),
+        accountLabel: this.getAccountLabel(slot),
+      })
+      this.persistCodexAccountStates()
+      throw error
+    }
     const errorClass = this.codexPhysicalErrorClass(error)
     const policy = RETRY_POLICY[errorClass]
     if (!policy.retryableSameRequest && !policy.retryableDifferentAccount) {
@@ -3315,111 +3471,6 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
         cooldownModels,
         hasUsableAccount: () => this.findImageRequestSlot(modelName) !== null,
       })
-    }
-  }
-
-  /**
-   * Dispatch exactly one server-side Responses tool request. A successful HTTP
-   * response is the upstream acceptance boundary even when its SSE body is
-   * still being parsed locally, so a malformed or interrupted body can never
-   * cause this model request to be replayed.
-   */
-  private async dispatchCodexServerToolRequest(
-    dispatch: ProviderPhysicalDispatch<CodexExecutionRequest>,
-    options: CodexServerToolExecutionOptions
-  ): Promise<Response> {
-    assertProviderPhysicalDispatch({
-      dispatch,
-      backend: "codex",
-      label: "Codex server tool dispatch",
-    })
-    if (dispatch.request.model !== dispatch.attempt.model) {
-      throw new Error(
-        "Codex server tool request model does not match its physical attempt model"
-      )
-    }
-
-    const request = dispatch.request
-    const modelName = request.model
-    let slot: CodexAccountSlot | undefined
-
-    try {
-      options.signal?.throwIfAborted()
-      slot = this.selectRequestSlot(
-        modelName,
-        this.getLocalProjectionKey(request),
-        { preferWarmPool: false }
-      )
-      const token = await this.getBearerToken(slot)
-      if (!token) {
-        throw new Error(
-          "Codex backend not configured: no API key or access token"
-        )
-      }
-
-      const { codexRequest: assembledCodexRequest, clientMetadata } =
-        this.attachBridgeNativeClientMetadata(
-          request,
-          buildCodexRequest(
-            {
-              ...request,
-              modelProfile: getCodexModelProfile(
-                modelName,
-                this.modelCatalogScope(slot)
-              ),
-            },
-            modelName
-          ) as Record<string, unknown>
-        )
-      const codexRequest = this.cacheService.injectSessionCacheKey(
-        assembledCodexRequest,
-        this.getUpstreamIdentity(request)
-      )
-      const url = this.buildUrl(slot, "responses")
-      const headers = this.buildHeaders(slot, token, true, {
-        localProjectionKey: this.getLocalProjectionKey(request),
-        upstreamIdentity: this.getUpstreamIdentity(request),
-        clientMetadata,
-        useResponsesLite: this.usesResponsesLite(modelName, slot),
-      })
-      const timeoutSignal = AbortSignal.timeout(options.timeoutMs)
-      const fetchOptions: RequestInit & { dispatcher?: unknown } = {
-        method: "POST",
-        headers,
-        body: JSON.stringify(prepareCodexRequestForSend(codexRequest)),
-        signal: options.signal
-          ? AbortSignal.any([options.signal, timeoutSignal])
-          : timeoutSignal,
-      }
-      const dispatcher = this.buildProxyDispatcher(slot)
-      if (dispatcher) {
-        fetchOptions.dispatcher = dispatcher
-      }
-
-      const response = await fetch(url, fetchOptions)
-      if (!response.ok) {
-        const errorBody = await response.text()
-        throw createCodexApiErrorFromBody(response.status, errorBody)
-      }
-
-      this.captureCodexRateLimitHeaders(
-        response.headers,
-        slot,
-        modelName,
-        "request"
-      )
-      await dispatch.lifecycle.accept({})
-      markAccountSuccess(slot, modelName)
-      return response
-    } catch (error) {
-      if (
-        dispatch.lifecycle.acceptanceStarted ||
-        isProviderAttemptRetryableError(error)
-      ) {
-        throw error
-      }
-      options.signal?.throwIfAborted()
-      throw await this.toRetryableCodexPhysicalFailure(error, modelName, slot)
     }
   }
 
@@ -4812,6 +4863,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
         response.body,
         requestSignal.signal
       )) {
+        this.captureCodexRateLimitEvent(payload, slot, modelName)
         this.captureCodexTurnStateFromSsePayload(turnContext, payload)
         if (firstUpstreamMs === undefined)
           firstUpstreamMs = Date.now() - requestStartedAt
@@ -5160,6 +5212,7 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
         abortSignal.addEventListener("abort", onAbort, { once: true })
         abortListenerAttached = true
       }
+      this.captureCodexUpgradeQuota(ws, slot, modelName)
       const preparedCodexRequest = prepareCodexRequestForSend(codexRequest)
       this.capturePreparedWireInput(
         capturePreparedWireInput,
@@ -5176,6 +5229,11 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       )
 
       for await (const msg of this.wsService.streamViaWebSocket(ws, wsBody)) {
+        this.captureCodexRateLimitEvent(
+          msg as Record<string, unknown>,
+          slot,
+          modelName
+        )
         this.captureCodexTurnStateFromSsePayload(
           turnContext,
           msg as Record<string, unknown>
@@ -5316,6 +5374,54 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
         `blocks=${state.blockIndex} hasToolCall=${state.hasToolCall} ` +
         `slot=${this.getAccountLabel(slot)}`
     )
+  }
+
+  private captureCodexUpgradeQuota(
+    ws: WebSocket,
+    slot: CodexAccountSlot,
+    modelName: string
+  ): void {
+    if (this.capturedQuotaConnections.has(ws)) return
+    this.capturedQuotaConnections.add(ws)
+    const metadata = this.wsService.getConnectionMetadata(ws)
+    if (!metadata?.quota || !metadata.quotaObservedAt) return
+    const model = this.normalizeCodexModelName(modelName)
+    if (
+      !metadata.serverModel ||
+      this.normalizeCodexModelName(metadata.serverModel) !== model
+    )
+      return
+    const existing = slot.rateLimitSnapshots.get(model)?.request
+    if (existing && existing.updatedAt >= metadata.quotaObservedAt) return
+    this.setRateLimitSnapshot(slot, {
+      model,
+      displayModel: this.getCodexDisplayModel(model),
+      source: "request",
+      updatedAt: metadata.quotaObservedAt,
+      ...(metadata.quota.primary ? { primary: metadata.quota.primary } : {}),
+      ...(metadata.quota.secondary
+        ? { secondary: metadata.quota.secondary }
+        : {}),
+    })
+  }
+
+  /** Read only quota events carried by an already-authorized live request. */
+  private captureCodexRateLimitEvent(
+    payload: Record<string, unknown>,
+    slot: CodexAccountSlot,
+    modelName: string
+  ): void {
+    const windows = parseCodexRateLimitEvent(payload)
+    if (!windows) return
+    const model = this.normalizeCodexModelName(modelName)
+    this.setRateLimitSnapshot(slot, {
+      model,
+      displayModel: this.getCodexDisplayModel(model),
+      source: "request",
+      updatedAt: Date.now(),
+      ...(windows.primary ? { primary: windows.primary } : {}),
+      ...(windows.secondary ? { secondary: windows.secondary } : {}),
+    })
   }
 
   // ── Rate Limit Header Parsing ───────────────────────────────────────

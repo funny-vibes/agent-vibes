@@ -14,20 +14,19 @@
 </p>
 
 <p align="center">
-  <strong>统一 Agent 网关</strong> —
-  通过 <strong>Claude Code CLI</strong> 和 <strong>Cursor IDE</strong>
-  使用 <strong>Antigravity</strong>、<strong>Codex</strong>
-  与 <strong>Kiro (AWS)</strong> AI 后端。
+  <strong>在 Cursor 中使用多种 AI 编程后端</strong> — 接入
+  <strong>Antigravity</strong>、<strong>Codex</strong> 和
+  <strong>Kiro (AWS)</strong>，也支持 <strong>Claude Code CLI</strong>。
 </p>
 
 ## 概览
 
-Agent Vibes 是一个统一的 AI Agent 网关。它不只是做客户端与后端之间的协议转换，还完整实现了 Cursor 原生 ConnectRPC/gRPC Agent 通道与流式工具调用循环，并在 Antigravity、Claude 兼容、Codex、OpenAI-compatible 与 Kiro (AWS CodeWhisperer) 等后端之间进行请求路由。
+Agent Vibes 是面向 Cursor 的扩展与本地桥接服务，用于连接 Antigravity、Codex、Claude 兼容接口和 Kiro 等后端。支持 Cursor Agent 的流式对话与工具调用，并提供账号管理、模型选择和额度查看；也支持 Claude Code CLI。
 
 **客户端**（前端）：
 
-- **Claude Code CLI** — Anthropic API
 - **Cursor IDE** — 协议兼容的原生 ConnectRPC/gRPC 实现
+- **Claude Code CLI** — Anthropic API
 
 **后端**（后端）：
 
@@ -151,7 +150,7 @@ Agent Vibes 是一个统一的 AI Agent 网关。它不只是做客户端与后�
 Cursor 客户端侧使用 free 账号即可，不需要开通 Cursor 付费订阅。
 
 从 [GitHub Releases](https://github.com/funny-vibes/agent-vibes/releases) 一键下载并安装：
-兼容 Cursor 版本：`3.20.17`。
+兼容 Cursor 版本：`3.35.4`。
 
 #### macOS Apple Silicon
 
@@ -475,7 +474,7 @@ agent-vibes sync --codex
 行为：
 
 - `authMethod`：`"idc"`（Builder ID / IdC，需要 `clientId` + `clientSecret`）或 `"social"`（GitHub / Google）。
-- AWS 不返回 Anthropic 格式的 cache token 计数，Bridge 在客户端模拟 `cache_read_input_tokens` / `cache_creation_input_tokens`。
+- Kiro 当前未返回缓存读写 token 明细；Bridge 不模拟缓存计数，同一会话、同一模型优先复用可用账号。
 - 刷新后的 token 会写回 `~/.agent-vibes/data/kiro-accounts.json`，后台每 15 分钟自动刷新一次。
 
 ## SSH 远程开发
@@ -684,24 +683,26 @@ agent-vibes/
 
 ## API 端点
 
-| 路径                           | 方法 | 协议                     | 说明                     |
-| ------------------------------ | ---- | ------------------------ | ------------------------ |
-| `/v1/messages`                 | POST | Anthropic API (SSE)      | Claude Code CLI          |
-| `/v1/messages/count_tokens`    | POST | Anthropic API            | 请求 token 计数          |
-| `/v1/web-gpt/chat/completions` | POST | OpenAI Chat API          | ChatGPT 网页额度（文本） |
-| `/v1/web-gpt/responses`        | POST | OpenAI Responses API     | ChatGPT 网页额度（文本） |
-| `/v1/web-gpt/models`           | GET  | REST JSON                | 网页端模型列表           |
-| `/v1/realtime/calls`           | POST | WebRTC SDP               | ChatGPT OAuth 语音       |
-| `/agent.v1.AgentService/Run`   | POST | ConnectRPC (HTTP/2 BiDi) | Cursor IDE（Agent 模式） |
-| `/v1/models`                   | GET  | REST JSON                | Anthropic 模型列表       |
-| `/v1/anthropic/models`         | GET  | REST JSON                | 可用模型列表             |
-| `/health`                      | GET  | REST JSON                | 健康检查                 |
-| `/docs`                        | GET  | Swagger UI               | API 文档                 |
+本地桥接服务默认端口为 `2026`（源码运行模式下可在 `/docs` 查看 Swagger UI）。设置 `BRIDGE_MODE=gateway` 可启用纯 API 网关模式（剥离 Cursor 协议路由）。
 
-`/v1/realtime/calls` 使用已配置的 ChatGPT OAuth 账号，将浏览器 WebRTC SDP
-offer 交换为 SDP answer。该接口不使用 Platform API key，并强制要求配置
-`PROXY_API_KEY`。上游能力目前仍属实验性；未获开放的账号会收到 `503`，错误码为
-`realtime_not_available`。
+<!-- markdownlint-disable MD060 -->
+
+| 协议 / 领域   | 路径                                                                                       | 方法                      | 鉴权边界                                            | 用途                                                                   |
+| ------------- | ------------------------------------------------------------------------------------------ | ------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------- |
+| Cursor IDE    | `/agent.v1.AgentService/Run`（及 `agent.v1.*` / `aiserver.v1.*`）                          | POST                      | Cursor 客户端                                       | Cursor Agent 双向流、Diff Review、BugBot 及官方透传                    |
+| Anthropic     | `/v1/messages`、`/v1/messages/count_tokens`                                                | POST                      | `PROXY_API_KEY`（本机可选）                         | Claude Code / Anthropic 兼容对话与 token 计数                          |
+| OpenAI        | `/v1/chat/completions`、`/v1/responses`、`/v1/completions`                                 | POST                      | `PROXY_API_KEY`（本机可选）                         | OpenAI Chat、Responses 与 Legacy Completions                           |
+| 图像          | `/v1/images/generations`、`/v1/images/edits`、`/v1/images/jobs/{id}`                       | POST / GET                | `PROXY_API_KEY`（强制）                             | 同步/异步图片生成与多参考图编辑                                        |
+| 音频          | `/v1/audio/transcriptions`、`/v1/audio/speech`                                             | POST                      | `PROXY_API_KEY`（强制）                             | 文件音频转写（STT）与语音合成流（TTS）                                 |
+| Realtime 语音 | `/v1/realtime/calls`、`/v1/realtime/calls/{id}`                                            | POST / GET / DELETE       | `PROXY_API_KEY`（强制）                             | Codex WebRTC SDP 实时语音（`gpt-live*`）                               |
+| Google Gemini | `/v1beta/models`、`/v1[beta]/models/{model}:{method}`                                      | GET / POST                | `PROXY_API_KEY`（本机可选）                         | Gemini SDK `generateContent` / `streamGenerateContent` / `countTokens` |
+| MCP           | `/mcp`、`/mcp/{token}`、`WS /mcp/agent`                                                    | GET / POST / WS           | `MCP_API_KEY`（强制）                               | Streamable HTTP MCP 服务端与 WebSocket 编辑器反向中继                  |
+| 模型列表      | `/v1/models`、`/v1/anthropic/models`                                                       | GET                       | `PROXY_API_KEY`（本机可选）                         | 统一模型列表（携带 `x-goog-api-key` 时自动适配 Google 格式）           |
+| 路由          | `/v1/routing/codex/availability`                                                           | GET                       | `PROXY_API_KEY`（强制）                             | Codex 纯缓存路由可用性查询                                             |
+| 健康与运维    | `/health`、`/pool/*`、`/quota/*`、`/usage/*`、`/maintenance/clear-cache`、`/api/context/*` | GET / POST / DELETE       | `/health` 公开；其余限回环或有效 `PROXY_API_KEY`    | 健康检查、账号池/配额/用量观测、缓存与会话上下文运维                   |
+| 本机控制面    | `/api/claude/*`、`/api/kiro/*`、`/api/antigravity/*`、`/api/agent-input/*`                 | GET / POST / PUT / DELETE | 严格仅限直连 Loopback（`agent-input` 另需控制令牌） | 本机 IDE/CLI 凭据同步、OAuth 登录、工作区与分支控制                    |
+
+<!-- markdownlint-enable MD060 -->
 
 ## 技术栈
 

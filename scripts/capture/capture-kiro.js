@@ -2,7 +2,7 @@
 /**
  * Kiro Traffic Capture
  *
- * Captures agent-vibes -> Kiro/AWS CodeWhisperer API traffic by inserting
+ * Captures agent-vibes -> Kiro CLI API traffic by inserting
  * mitmdump into Clash Verge's runtime config and reloading mihomo via API.
  *
  * Flow: agent-vibes -> TUN -> Clash -> capture-mitm(:10445) -> Clash(VMess) -> Kiro API
@@ -35,9 +35,10 @@ const CAPTURE_RULE_BLOCK_END = "# <<< agent-vibes kiro capture rules"
 
 // Kiro target domains
 const KIRO_DOMAINS = [
-  "q.us-east-1.amazonaws.com",
-  "codewhisperer.us-east-1.amazonaws.com",
+  "runtime.us-east-1.kiro.dev",
+  "management.us-east-1.kiro.dev",
   "oidc.us-east-1.amazonaws.com",
+  "prod.us-east-1.auth.desktop.kiro.dev",
 ]
 
 let mitmdumpBin = null
