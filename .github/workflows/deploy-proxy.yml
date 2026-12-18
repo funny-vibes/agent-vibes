@@ -10,6 +10,12 @@ on:
       - "package-lock.json"
       - ".github/workflows/deploy-proxy.yml"
   workflow_dispatch:
+    inputs:
+      sync_secrets:
+        description: "Overwrite existing server .env and data/*-accounts.json from GitHub Secrets"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   deploy:
@@ -150,12 +156,13 @@ jobs:
           }
 
           const dataDir = path.join(sourceDir, "data")
+          const seedDataDir = path.join(bundleDir, "seed-data")
           if (fs.existsSync(dataDir)) {
-            fs.cpSync(dataDir, path.join(bundleDir, "data"), {
+            fs.cpSync(dataDir, seedDataDir, {
               recursive: true,
             })
           } else {
-            fs.mkdirSync(path.join(bundleDir, "data"), { recursive: true })
+            fs.mkdirSync(seedDataDir, { recursive: true })
           }
           const envExample = [
             ".env.production.example",
@@ -178,7 +185,7 @@ jobs:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          source: ".deploy-bundle/dist/,.deploy-bundle/package.json,.deploy-bundle/node_modules/,.deploy-bundle/.env.production.example,.deploy-bundle/data/"
+          source: ".deploy-bundle/dist/,.deploy-bundle/package.json,.deploy-bundle/node_modules/,.deploy-bundle/.env.production.example,.deploy-bundle/seed-data/"
           target: "/opt/protocol-bridge"
           strip_components: 1
 
@@ -187,21 +194,41 @@ jobs:
         env:
           PROXY_ENV_PRODUCTION: ${{ secrets.PROXY_ENV_PRODUCTION }}
           DEPLOY_DOMAIN: ${{ secrets.DEPLOY_DOMAIN }}
+          SYNC_SECRETS: ${{ inputs.sync_secrets == true && 'true' || 'false' }}
         with:
           host: ${{ secrets.DEPLOY_HOST }}
           username: ${{ secrets.DEPLOY_USER }}
           key: ${{ secrets.DEPLOY_SSH_KEY }}
-          envs: PROXY_ENV_PRODUCTION,DEPLOY_DOMAIN
+          envs: PROXY_ENV_PRODUCTION,DEPLOY_DOMAIN,SYNC_SECRETS
           script: |
             cd /opt/protocol-bridge
-            if [ -n "$PROXY_ENV_PRODUCTION" ]; then
-              if ! printf '%s' "$PROXY_ENV_PRODUCTION" | base64 -d > .env 2>/dev/null; then
-                printf '%s' "$PROXY_ENV_PRODUCTION" > .env
+            mkdir -p data
+            if [ -d seed-data ]; then
+              for src in seed-data/*-accounts.json; do
+                [ -f "$src" ] || continue
+                base=$(basename "$src")
+                dest="data/$base"
+                if [ "$SYNC_SECRETS" = "true" ] || [ ! -s "$dest" ]; then
+                  cp "$src" "$dest"
+                  chmod 600 "$dest"
+                else
+                  echo "Preserving existing $dest (pass sync_secrets=true to overwrite)"
+                fi
+              done
+              rm -rf seed-data
+            fi
+            if [ "$SYNC_SECRETS" = "true" ] || [ ! -s .env ]; then
+              if [ -n "$PROXY_ENV_PRODUCTION" ]; then
+                if ! printf '%s' "$PROXY_ENV_PRODUCTION" | base64 -d > .env 2>/dev/null; then
+                  printf '%s' "$PROXY_ENV_PRODUCTION" > .env
+                fi
+              elif [ -f .env.production ]; then
+                cp .env.production .env
+              else
+                cp .env.production.example .env
               fi
-            elif [ -f .env.production ]; then
-              cp .env.production .env
             else
-              cp .env.production.example .env
+              echo "Preserving existing .env (pass sync_secrets=true to overwrite)"
             fi
             ensure_env_var() {
               key="$1"

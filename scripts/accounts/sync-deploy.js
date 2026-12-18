@@ -264,9 +264,12 @@ if (uploadedCount === 0) {
 if (triggerDeploy) {
   console.log("\n🔄 Triggering deployment workflow...")
   try {
-    execSync(`gh workflow run deploy-proxy.yml --repo ${REPO} --ref main`, {
-      stdio: "inherit",
-    })
+    execSync(
+      `gh workflow run deploy-proxy.yml --repo ${REPO} --ref main -f sync_secrets=true`,
+      {
+        stdio: "inherit",
+      }
+    )
     console.log("✅ Deployment triggered. Check: gh run list --repo " + REPO)
   } catch {
     console.log("⚠️  Could not trigger workflow. Push to main to deploy.")
