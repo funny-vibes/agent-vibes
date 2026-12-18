@@ -326,6 +326,7 @@ interface CodexStreamDispatchOptions {
 
 interface CodexNonStreamDispatchOptions {
   readonly forwardHeaders?: CodexForwardHeaders
+  readonly abortSignal?: AbortSignal
 }
 
 /**
@@ -3150,7 +3151,11 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     }
     this.onLiveRequestStart()
     try {
-      return await this.executeNonStreamOnce(dispatch, options.forwardHeaders)
+      return await this.executeNonStreamOnce(
+        dispatch,
+        options.forwardHeaders,
+        options.abortSignal
+      )
     } finally {
       this.onLiveRequestEnd()
     }
@@ -3569,10 +3574,11 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
    */
   private async executeNonStreamOnce(
     dispatch: ProviderPhysicalDispatch<CodexExecutionRequest>,
-    forwardHeaders?: CodexForwardHeaders
+    forwardHeaders?: CodexForwardHeaders,
+    abortSignal?: AbortSignal
   ): Promise<AnthropicResponse> {
     const request = dispatch.request
-    await this.refreshModelCatalogs()
+    await this.refreshModelCatalogs(abortSignal)
     const modelName = request.model
     let slot: CodexAccountSlot
     try {
@@ -3651,9 +3657,16 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
             request,
             forwardHeaders,
             turnContext,
-            attemptReceipt
+            attemptReceipt,
+            abortSignal
           )
         } catch (e) {
+          if (
+            abortSignal?.aborted ||
+            e instanceof UpstreamRequestAbortedError
+          ) {
+            throw e
+          }
           const failureAction = resolveCodexWebSocketFailure(e, {
             isApiKeyMode: this.isApiKeyMode(slot),
           })
@@ -3739,7 +3752,8 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
             modelName
           ),
           forwardHeaders,
-          turnContext
+          turnContext,
+          abortSignal
         )
       }
 
@@ -3752,6 +3766,12 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       markAccountSuccess(slot, modelName)
       return result
     } catch (error) {
+      if (
+        abortSignal?.aborted ||
+        error instanceof UpstreamRequestAbortedError
+      ) {
+        throw error
+      }
       if (dispatch.lifecycle.acceptanceStarted) {
         throw error
       }
@@ -3781,7 +3801,8 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     >,
     omitAccountId: boolean = false,
     forwardHeaders?: CodexForwardHeaders,
-    turnContext?: CodexTurnContext
+    turnContext?: CodexTurnContext,
+    abortSignal?: AbortSignal
   ): Promise<AnthropicResponse> {
     const requestStartedAt = Date.now()
     const conversationId = this.getLocalProjectionKey(request)
@@ -3821,11 +3842,12 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       `[Codex][HTTP Request][Payload] ${summarizeCodexRequestForLogs(preparedCodexRequest)}`
     )
 
+    const requestSignal = createAbortSignalWithTimeout(300_000, abortSignal)
     const fetchOptions: RequestInit & { dispatcher?: unknown } = {
       method: "POST",
       headers,
       body: requestBody,
-      signal: AbortSignal.timeout(300_000),
+      signal: requestSignal.signal,
     }
 
     const dispatcher = this.buildProxyDispatcher(slot)
@@ -3833,108 +3855,121 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       fetchOptions.dispatcher = dispatcher
     }
 
-    const response = await fetch(url, fetchOptions)
+    try {
+      const response = await fetch(url, fetchOptions)
 
-    if (!response.ok) {
-      const errorBody = await response.text()
-      this.logger.error(
-        `[Codex] Request failed: status=${response.status}, body=${errorBody.slice(0, 500)}`
-      )
-
-      const failureAction = resolveCodexHttpErrorResponse(
-        response.status,
-        errorBody,
-        {
-          omitAccountId,
-          isApiKeyMode: this.isApiKeyMode(slot),
-        }
-      )
-
-      switch (failureAction.kind) {
-        case "retry_http_without_account":
-          this.logger.warn(
-            `[Codex] deactivated_workspace for ${this.getAccountLabel(slot)}; retrying on a new physical attempt without Chatgpt-Account-Id`
-          )
-          this.recordHttpFallbackTransport(
-            conversationId,
-            slot,
-            modelName,
-            "HTTP rejected the account header",
-            true
-          )
-          throw new ProviderAttemptRetryableError(
-            "Codex HTTP rejected the account header; retry on a new physical attempt",
-            {
-              backend: "codex",
-              errorClass: "auth_failed",
-              statusCode: response.status,
-              maxRetries: 1,
-              nextTransport: "http",
-            }
-          )
-        case "throw_codex_api_error":
-          throw createCodexApiErrorFromBody(
-            failureAction.statusCode,
-            failureAction.body,
-            { retryAfterHeader: response.headers.get("retry-after") }
-          )
-      }
-    }
-
-    // Read the full SSE stream and find response.completed
-    this.captureCodexRateLimitHeaders(
-      response.headers,
-      slot,
-      modelName,
-      "request"
-    )
-    this.modelCatalogCache.invalidate(
-      this.modelCatalogScope(slot),
-      response.headers.get("x-models-etag")
-    )
-    this.captureCodexTurnStateFromHttpHeaders(turnContext, response.headers)
-    if (!response.body)
-      throw new CodexApiError(502, "Codex response has no body")
-    const collectedItems: Record<string, unknown>[] = []
-    for await (const event of readCodexResponseEvents(
-      response.body,
-      fetchOptions.signal ?? undefined
-    )) {
-      readCodexResponseOutcome(event)
-      this.captureCodexTurnStateFromSsePayload(turnContext, event)
-      if (
-        event.type === "response.output_item.done" &&
-        event.item &&
-        typeof event.item === "object"
-      )
-        collectedItems.push(event.item as Record<string, unknown>)
-      if (event.type === "response.completed") {
-        this.logCodexUsage(
-          "http",
-          modelName,
-          cacheId,
-          slot,
-          event,
-          requestStartedAt
+      if (!response.ok) {
+        const errorBody = await response.text()
+        this.logger.error(
+          `[Codex] Request failed: status=${response.status}, body=${errorBody.slice(0, 500)}`
         )
-        const completedResponse = event.response as Record<string, unknown>
-        const output = completedResponse.output
-        const completedEvent =
-          Array.isArray(output) && output.length
-            ? event
-            : {
-                ...event,
-                response: { ...completedResponse, output: collectedItems },
+
+        const failureAction = resolveCodexHttpErrorResponse(
+          response.status,
+          errorBody,
+          {
+            omitAccountId,
+            isApiKeyMode: this.isApiKeyMode(slot),
+          }
+        )
+
+        switch (failureAction.kind) {
+          case "retry_http_without_account":
+            this.logger.warn(
+              `[Codex] deactivated_workspace for ${this.getAccountLabel(slot)}; retrying on a new physical attempt without Chatgpt-Account-Id`
+            )
+            this.recordHttpFallbackTransport(
+              conversationId,
+              slot,
+              modelName,
+              "HTTP rejected the account header",
+              true
+            )
+            throw new ProviderAttemptRetryableError(
+              "Codex HTTP rejected the account header; retry on a new physical attempt",
+              {
+                backend: "codex",
+                errorClass: "auth_failed",
+                statusCode: response.status,
+                maxRetries: 1,
+                nextTransport: "http",
               }
-        const result = translateCodexToClaudeNonStream(
-          completedEvent,
-          reverseToolMap
-        )
-        if (result) return result
+            )
+          case "throw_codex_api_error":
+            throw createCodexApiErrorFromBody(
+              failureAction.statusCode,
+              failureAction.body,
+              { retryAfterHeader: response.headers.get("retry-after") }
+            )
+        }
       }
-    }
 
-    throw new Error("Codex stream ended without response.completed event")
+      // Read the full SSE stream and find response.completed
+      this.captureCodexRateLimitHeaders(
+        response.headers,
+        slot,
+        modelName,
+        "request"
+      )
+      this.modelCatalogCache.invalidate(
+        this.modelCatalogScope(slot),
+        response.headers.get("x-models-etag")
+      )
+      this.captureCodexTurnStateFromHttpHeaders(turnContext, response.headers)
+      if (!response.body)
+        throw new CodexApiError(502, "Codex response has no body")
+      const collectedItems: Record<string, unknown>[] = []
+      for await (const event of readCodexResponseEvents(
+        response.body,
+        requestSignal.signal
+      )) {
+        readCodexResponseOutcome(event)
+        this.captureCodexTurnStateFromSsePayload(turnContext, event)
+        if (
+          event.type === "response.output_item.done" &&
+          event.item &&
+          typeof event.item === "object"
+        )
+          collectedItems.push(event.item as Record<string, unknown>)
+        if (event.type === "response.completed") {
+          this.logCodexUsage(
+            "http",
+            modelName,
+            cacheId,
+            slot,
+            event,
+            requestStartedAt
+          )
+          const completedResponse = event.response as Record<string, unknown>
+          const output = completedResponse.output
+          const completedEvent =
+            Array.isArray(output) && output.length
+              ? event
+              : {
+                  ...event,
+                  response: { ...completedResponse, output: collectedItems },
+                }
+          const result = translateCodexToClaudeNonStream(
+            completedEvent,
+            reverseToolMap
+          )
+          if (result) return result
+        }
+      }
+
+      throw new Error("Codex stream ended without response.completed event")
+    } catch (error) {
+      if (abortSignal?.aborted) {
+        throw new UpstreamRequestAbortedError(
+          abortSignal.reason instanceof Error
+            ? abortSignal.reason.message
+            : "Codex HTTP request aborted"
+        )
+      }
+      throw error
+    } finally {
+      requestSignal.cleanup()
+    }
   }
 
   /**
@@ -3958,7 +3993,8 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
     >,
     forwardHeaders?: CodexForwardHeaders,
     turnContextOverride?: CodexTurnContext,
-    attemptReceipt: CodexPhysicalAttemptReceipt = {}
+    attemptReceipt: CodexPhysicalAttemptReceipt = {},
+    abortSignal?: AbortSignal
   ): Promise<AnthropicResponse> {
     const requestStartedAt = Date.now()
     const httpUrl = this.buildUrl(slot, "responses")
@@ -4062,37 +4098,82 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
       ws: WebSocket,
       requestForSend: Record<string, unknown>
     ): Promise<AnthropicResponse> => {
-      const wsBody = buildWsBody(requestForSend)
-      logWsRequest(wsBody)
-      const completedEvent = await this.wsService.sendViaWebSocket(ws, wsBody, {
-        onMessage: (msg) =>
-          this.captureCodexTurnStateFromSsePayload(
-            turnContext,
-            msg as Record<string, unknown>
-          ),
-      })
-      this.logCodexUsage(
-        "websocket",
-        modelName,
-        cacheId,
-        slot,
-        completedEvent as Record<string, unknown>,
-        requestStartedAt
-      )
-      captureNonStreamResponse(completedEvent as Record<string, unknown>)
-
-      const result = translateCodexToClaudeNonStream(
-        completedEvent as Record<string, unknown>,
-        reverseToolMap
-      )
-      if (!result) {
-        throw new Error("WebSocket response did not contain valid completion")
+      if (abortSignal?.aborted) {
+        throw new UpstreamRequestAbortedError(
+          abortSignal.reason instanceof Error
+            ? abortSignal.reason.message
+            : "Codex WebSocket request aborted"
+        )
       }
+      let responseCompleted = false
+      const onAbort = () => {
+        if (responseCompleted) {
+          return
+        }
+        if (sessionId) {
+          this.wsService.invalidateSessionConnection(
+            sessionId,
+            ws,
+            "abort_signal"
+          )
+        } else {
+          ws.close()
+        }
+      }
+      if (abortSignal) {
+        abortSignal.addEventListener("abort", onAbort, { once: true })
+      }
+      try {
+        const wsBody = buildWsBody(requestForSend)
+        logWsRequest(wsBody)
+        const completedEvent = await this.wsService.sendViaWebSocket(
+          ws,
+          wsBody,
+          {
+            onMessage: (msg) =>
+              this.captureCodexTurnStateFromSsePayload(
+                turnContext,
+                msg as Record<string, unknown>
+              ),
+          }
+        )
+        responseCompleted = true
+        this.logCodexUsage(
+          "websocket",
+          modelName,
+          cacheId,
+          slot,
+          completedEvent as Record<string, unknown>,
+          requestStartedAt
+        )
+        captureNonStreamResponse(completedEvent as Record<string, unknown>)
 
-      this.logger.log(
-        `[Codex] WebSocket non-stream response: model=${result.model}, stop=${result.stop_reason}`
-      )
-      return result
+        const result = translateCodexToClaudeNonStream(
+          completedEvent as Record<string, unknown>,
+          reverseToolMap
+        )
+        if (!result) {
+          throw new Error("WebSocket response did not contain valid completion")
+        }
+
+        this.logger.log(
+          `[Codex] WebSocket non-stream response: model=${result.model}, stop=${result.stop_reason}`
+        )
+        return result
+      } catch (error) {
+        if (abortSignal?.aborted) {
+          throw new UpstreamRequestAbortedError(
+            abortSignal.reason instanceof Error
+              ? abortSignal.reason.message
+              : "Codex WebSocket request aborted"
+          )
+        }
+        throw error
+      } finally {
+        if (abortSignal) {
+          abortSignal.removeEventListener("abort", onAbort)
+        }
+      }
     }
 
     if (sessionId && conversationId && sessionId !== conversationId) {

@@ -53,7 +53,8 @@ export class ChatCompletionsService {
   // ── Chat Completions ──────────────────────────────────────────────────
 
   async createChatCompletion(
-    req: OpenAiChatCompletionRequest
+    req: OpenAiChatCompletionRequest,
+    abortSignal?: AbortSignal
   ): Promise<OpenAiChatCompletionResponse> {
     const dto = translateOpenAiChatToCreateMessage(req)
     dto.stream = false
@@ -62,7 +63,8 @@ export class ChatCompletionsService {
         dto,
         undefined,
         undefined,
-        req.provider === "codex" ? "codex" : undefined
+        req.provider === "codex" ? "codex" : undefined,
+        abortSignal
       )
     const created = Math.floor(Date.now() / 1000)
     return translateAnthropicToOpenAiChat(response, req.model, created)
@@ -77,7 +79,8 @@ export class ChatCompletionsService {
    * propagate to the controller, which renders an OpenAI error frame.
    */
   async *createChatCompletionStream(
-    req: OpenAiChatCompletionRequest
+    req: OpenAiChatCompletionRequest,
+    abortSignal?: AbortSignal
   ): AsyncGenerator<string, void, unknown> {
     const dto = translateOpenAiChatToCreateMessage(req)
     dto.stream = true
@@ -93,7 +96,8 @@ export class ChatCompletionsService {
       dto,
       undefined,
       undefined,
-      req.provider === "codex" ? "codex" : undefined
+      req.provider === "codex" ? "codex" : undefined,
+      abortSignal
     )
     for await (const chunk of upstream) {
       for (const frame of translator.push(chunk)) {
@@ -122,7 +126,13 @@ export class ChatCompletionsService {
     const dto = translateOpenAiResponseToCreateMessage(req)
     dto.stream = false
     const response: AnthropicResponse =
-      await this.messagesService.createMessage(dto)
+      await this.messagesService.createMessage(
+        dto,
+        undefined,
+        undefined,
+        undefined,
+        context.signal
+      )
     return translateAnthropicToOpenAiResponse(
       response,
       req,
@@ -155,7 +165,13 @@ export class ChatCompletionsService {
     for (const frame of translator.start()) {
       yield frame
     }
-    const upstream = this.messagesService.createMessageStream(dto)
+    const upstream = this.messagesService.createMessageStream(
+      dto,
+      undefined,
+      undefined,
+      undefined,
+      context.signal
+    )
     for await (const chunk of upstream) {
       for (const frame of translator.push(chunk)) {
         yield frame
@@ -169,11 +185,18 @@ export class ChatCompletionsService {
   // ── Legacy Completions ────────────────────────────────────────────────
 
   async createCompletion(
-    req: OpenAiCompletionRequest
+    req: OpenAiCompletionRequest,
+    abortSignal?: AbortSignal
   ): Promise<OpenAiCompletionResponse> {
     const dto = translateOpenAiCompletionToCreateMessage(req)
     dto.stream = false
-    const response = await this.messagesService.createMessage(dto)
+    const response = await this.messagesService.createMessage(
+      dto,
+      undefined,
+      undefined,
+      undefined,
+      abortSignal
+    )
     const created = Math.floor(Date.now() / 1000)
     return translateAnthropicToOpenAiCompletion(response, req.model, created)
   }
@@ -182,7 +205,8 @@ export class ChatCompletionsService {
    * Stream a legacy text-completion SSE sequence (`text_completion` chunks).
    */
   async *createCompletionStream(
-    req: OpenAiCompletionRequest
+    req: OpenAiCompletionRequest,
+    abortSignal?: AbortSignal
   ): AsyncGenerator<string, void, unknown> {
     const dto = translateOpenAiCompletionToCreateMessage(req)
     dto.stream = true
@@ -193,7 +217,13 @@ export class ChatCompletionsService {
       model: req.model,
     })
 
-    const upstream = this.messagesService.createMessageStream(dto)
+    const upstream = this.messagesService.createMessageStream(
+      dto,
+      undefined,
+      undefined,
+      undefined,
+      abortSignal
+    )
     for await (const chunk of upstream) {
       for (const frame of translator.push(chunk)) {
         yield frame

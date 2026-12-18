@@ -114,11 +114,20 @@ interface ChatCompletionRequest {
   [key: string]: unknown
 }
 
+function normalizeOpenAiCompatModelId(modelName: string): string {
+  return modelName
+    .toLowerCase()
+    .trim()
+    .replace(/^[^/]+\//, "")
+}
+
 function supportsOpenAiCompatReasoning(modelName: string): boolean {
-  const normalized = modelName.toLowerCase().trim()
+  const normalized = normalizeOpenAiCompatModelId(modelName)
   return (
     /^o[1-9](?:$|[.-])/.test(normalized) ||
     /^gpt-(?:[5-9]|\d{2,})(?:$|[.-])/.test(normalized) ||
+    normalized.startsWith("gpt-daybreak") ||
+    normalized.startsWith("gpt-reserve") ||
     normalized.startsWith("codex")
   )
 }
@@ -1598,7 +1607,7 @@ export class OpenaiCompatService implements OnModuleInit {
         hasFunctionTools &&
         reasoningEffort !== "none" &&
         isOfficialOpenAiBaseUrl(account?.baseUrl) &&
-        /^gpt-6(?:$|[.-])/.test(dto.model.toLowerCase().trim())
+        /^gpt-6(?:$|[.-])/.test(normalizeOpenAiCompatModelId(dto.model))
       ) {
         reasoningEffort = "none"
       }
