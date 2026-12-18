@@ -1,12 +1,10 @@
 import { Injectable, Logger } from "@nestjs/common"
-import type {
-  ChatGptWebRealtimeCallRequest,
-  ChatGptWebRealtimeCallResult,
-} from "./chatgpt-web-realtime"
-import { ChatGptWebRealtimeServiceError } from "./chatgpt-web-realtime.service"
 import type { CodexVoiceAccountLease } from "./codex-realtime-account"
 import {
   buildCodexVoiceSession,
+  type CodexRealtimeCallRequest,
+  type CodexRealtimeCallResult,
+  CodexRealtimeServiceError,
   codexVoiceCallId,
   codexVoiceCallUrl,
   resolveCodexVoice,
@@ -27,11 +25,11 @@ export class CodexVoiceCallService {
   constructor(private readonly codex: CodexService) {}
 
   async createCall(
-    request: ChatGptWebRealtimeCallRequest
-  ): Promise<ChatGptWebRealtimeCallResult> {
-    const accountCount = this.codex.getChatGptWebRealtimeAccountCount()
+    request: CodexRealtimeCallRequest
+  ): Promise<CodexRealtimeCallResult> {
+    const accountCount = this.codex.getCodexVoiceAccountCount()
     if (accountCount === 0) {
-      throw new ChatGptWebRealtimeServiceError(
+      throw new CodexRealtimeServiceError(
         503,
         "realtime_not_configured",
         "No Codex OAuth account is configured for Codex voice"
@@ -59,7 +57,7 @@ export class CodexVoiceCallService {
     }
 
     if (excluded.size === 0) {
-      throw new ChatGptWebRealtimeServiceError(
+      throw new CodexRealtimeServiceError(
         503,
         "realtime_temporarily_unavailable",
         "All configured Codex accounts are temporarily unavailable"
@@ -68,7 +66,7 @@ export class CodexVoiceCallService {
     this.logger.warn(
       `Codex voice call failed across ${excluded.size} account(s): ${failures.join(" | ").slice(0, 1_000)}`
     )
-    throw new ChatGptWebRealtimeServiceError(
+    throw new CodexRealtimeServiceError(
       502,
       "realtime_upstream_unavailable",
       "Codex voice did not accept the call"
@@ -79,7 +77,7 @@ export class CodexVoiceCallService {
     body: string,
     lease: CodexVoiceAccountLease,
     failures: string[]
-  ): Promise<ChatGptWebRealtimeCallResult | null> {
+  ): Promise<CodexRealtimeCallResult | null> {
     let accessToken = lease.accessToken
     let authRefreshed = false
 
@@ -128,7 +126,7 @@ export class CodexVoiceCallService {
         // A malformed session is the caller's to fix, not the account's.
         if (response.status === 400) {
           lease.abandon()
-          throw new ChatGptWebRealtimeServiceError(
+          throw new CodexRealtimeServiceError(
             400,
             "invalid_session",
             `Codex voice rejected the session: ${detail(text)}`
@@ -139,7 +137,7 @@ export class CodexVoiceCallService {
         failures.push(`${lease.label}: HTTP ${response.status} ${detail(text)}`)
         return null
       } catch (error) {
-        if (error instanceof ChatGptWebRealtimeServiceError) throw error
+        if (error instanceof CodexRealtimeServiceError) throw error
         const message = error instanceof Error ? error.message : String(error)
         lease.reject(502, message)
         failures.push(`${lease.label}: ${message}`)

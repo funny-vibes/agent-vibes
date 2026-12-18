@@ -1,6 +1,5 @@
 import {
   GptRequestError,
-  resolveGptHistoryPolicy,
   type GptHistoryPolicy,
 } from "../shared/gpt-api-contract"
 import { Injectable, Logger } from "@nestjs/common"
@@ -8,8 +7,6 @@ import * as fs from "fs/promises"
 import * as path from "path"
 import { GoogleService } from "../google/google.service"
 import { CodexService } from "../openai/codex.service"
-import { ChatGptWebConversationService } from "../openai/chatgpt-web-conversation.service"
-import { readImageUrl } from "../openai/chatgpt-web-image"
 import {
   CODEX_IMAGE_MAX_REFERENCES,
   CODEX_IMAGE_MODEL,
@@ -20,7 +17,7 @@ import { normalizeImageAspectRatio } from "./image-aspect-ratio"
 /** Gemini's inline reference budget; Codex edits take CODEX_IMAGE_MAX_REFERENCES. */
 const GEMINI_IMAGE_MAX_REFERENCES = 3
 
-export type ImageGenerationProvider = "codex" | "gemini" | "chatgpt-web"
+export type ImageGenerationProvider = "codex" | "gemini"
 
 export interface ImageGenerationReference {
   path: string
@@ -31,8 +28,6 @@ export interface ImageGenerationReference {
 export interface ImageGenerationInput {
   prompt: string
   provider?: ImageGenerationProvider
-  /** Web image tools need a saved conversation, deleted after download. */
-  allowTemporaryHistory?: boolean
   historyPolicy?: GptHistoryPolicy
   model?: string
   conversationId?: string
@@ -60,8 +55,7 @@ export class ImageGenerationService {
 
   constructor(
     private readonly codexService: CodexService,
-    private readonly googleService: GoogleService,
-    private readonly chatGptWeb: ChatGptWebConversationService
+    private readonly googleService: GoogleService
   ) {}
 
   async generateImage(
@@ -78,8 +72,6 @@ export class ImageGenerationService {
     }
 
     // An explicit provider is a routing contract, not a fallback preference.
-    if (request.provider === "chatgpt-web")
-      return this.generateWithChatGptWeb(request)
     if (request.provider === "codex") {
       if (request.aspectRatio)
         throw new Error("Codex images do not support an exact aspect ratio")
@@ -139,60 +131,6 @@ export class ImageGenerationService {
       return ["gemini", "codex"]
     }
     return ["codex", "gemini"]
-  }
-
-  private async generateWithChatGptWeb(
-    input: ImageGenerationInput
-  ): Promise<ImageGenerationResult> {
-    resolveGptHistoryPolicy(
-      {
-        history_policy: input.historyPolicy,
-        allow_temporary_history: input.allowTemporaryHistory,
-      },
-      true
-    )
-    if (input.outputFormat && input.outputFormat !== "png")
-      throw new GptRequestError(
-        "ChatGPT Web images return PNG; output_format must be png",
-        "output_format"
-      )
-    if (input.background && input.background !== "auto") {
-      throw new Error("ChatGPT Web images support only background: auto")
-    }
-    if (input.aspectRatio) {
-      throw new Error("ChatGPT Web images do not support an exact aspect ratio")
-    }
-    const count =
-      (input.referenceImages?.length ?? 0) +
-      (input.referenceImagePaths?.length ?? 0)
-    if (count > CODEX_IMAGE_MAX_REFERENCES) {
-      throw new Error(
-        `At most ${CODEX_IMAGE_MAX_REFERENCES} reference images are accepted`
-      )
-    }
-    const references = await this.collectReferenceImages(
-      input,
-      CODEX_IMAGE_MAX_REFERENCES
-    )
-    const images = references.map((reference, index) => {
-      const parsed = readImageUrl(
-        `data:${reference.mimeType};base64,${reference.data}`,
-        index
-      )
-      if (!parsed.ok) throw new Error(parsed.reason)
-      return parsed.image
-    })
-    const result = await this.chatGptWeb.generateImage({
-      model: input.model || "gpt-5-5",
-      prompt: input.prompt,
-      images,
-      signal: AbortSignal.timeout(5 * 60 * 1000),
-    })
-    return {
-      imageData: Buffer.from(result.bytes).toString("base64"),
-      mimeType: result.mimeType,
-      provider: "chatgpt-web",
-    }
   }
 
   private async generateWithCodex(

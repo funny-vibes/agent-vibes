@@ -96,6 +96,30 @@ export function resolveDefaultAccountConfigPath(filename: string): string {
   )
 }
 
+export function resolveKiroCliDataDbPath(): string {
+  const home = os.homedir()
+  let dataDir: string
+  switch (process.platform) {
+    case "win32":
+      dataDir = path.join(
+        process.env.LOCALAPPDATA ||
+          process.env.APPDATA ||
+          path.join(home, "AppData", "Local"),
+        "kiro-cli"
+      )
+      break
+    case "darwin":
+      dataDir = path.join(home, "Library", "Application Support", "kiro-cli")
+      break
+    default:
+      dataDir = path.join(
+        process.env.XDG_DATA_HOME?.trim() || path.join(home, ".local", "share"),
+        "kiro-cli"
+      )
+  }
+  return path.join(dataDir, "data.sqlite3")
+}
+
 export function getAntigravityAccountsConfigPathCandidates(): string[] {
   const primaryCandidates = getAccountConfigPathCandidates(
     "antigravity-accounts.json"
@@ -398,55 +422,15 @@ export function detectCurrentAntigravityVersion(): string | null {
   return null
 }
 
-function getKiroAppPathCandidates(): string[] {
-  const envPath = String(process.env.KIRO_APP_PATH || "").trim()
-  const candidates = envPath ? [envPath] : []
-
-  switch (process.platform) {
-    case "darwin":
-      candidates.push(
-        "/Applications/Kiro.app",
-        "/Applications/Kiro - Insiders.app",
-        "/Applications/Kiro Beta.app",
-        "/Applications/Setapp/Kiro.app",
-        path.join(os.homedir(), "Applications", "Kiro.app")
-      )
-      break
-    case "win32":
-      candidates.push(
-        ...getWindowsAppPathCandidates("Kiro"),
-        ...getWindowsAppPathCandidates("Kiro - Insiders"),
-        ...getWindowsAppPathCandidates("Kiro Beta")
-      )
-      break
-    case "linux":
-      candidates.push(
-        ...getLinuxAppPathCandidates("Kiro"),
-        ...getLinuxAppPathCandidates("Kiro - Insiders"),
-        ...getLinuxAppPathCandidates("Kiro Beta")
-      )
-      break
-    default:
-      candidates.push(...getLinuxAppPathCandidates("Kiro"))
-      break
+export function detectCurrentKiroCliVersion(): string | null {
+  // The installed official bundle is the source of the client version.
+  for (const appPath of [
+    "/Applications/Kiro CLI.app",
+    path.join(os.homedir(), "Applications", "Kiro CLI.app"),
+  ]) {
+    const version = readVersionFromAppPath(appPath)
+    if (version) return version
   }
-
-  return uniquePaths(candidates)
-}
-
-export function detectCurrentKiroVersion(): string | null {
-  const explicitVersion = normalizeIdeVersion(process.env.KIRO_VERSION)
-  if (explicitVersion) {
-    return explicitVersion
-  }
-
-  for (const candidate of getKiroAppPathCandidates()) {
-    const version = readVersionFromAppPath(candidate)
-    if (version) {
-      return version
-    }
-  }
-
   return null
 }
 

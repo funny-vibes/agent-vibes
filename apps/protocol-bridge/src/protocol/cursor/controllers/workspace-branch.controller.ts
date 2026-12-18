@@ -8,6 +8,7 @@ import {
   Put,
   Req,
 } from "@nestjs/common"
+import { ApiOperation, ApiTags } from "@nestjs/swagger"
 import type { FastifyRequest } from "fastify"
 import {
   GitBranchService,
@@ -24,6 +25,7 @@ type BranchPickerState = GitBranchState | { kind: "no-project" }
 
 type BranchSelectionResult = { ok: boolean; message?: string }
 
+@ApiTags("Agent Input Control")
 @Controller("api/agent-input")
 export class WorkspaceBranchController {
   constructor(
@@ -32,6 +34,10 @@ export class WorkspaceBranchController {
   ) {}
 
   @Get("branches/:composerId")
+  @ApiOperation({
+    summary:
+      "Get Git branch picker state for a composer chat (loopback + control token)",
+  })
   async getBranches(
     @Req() request: FastifyRequest,
     @Headers("authorization") authorization: string | undefined,
@@ -47,6 +53,10 @@ export class WorkspaceBranchController {
   }
 
   @Put("branches/:composerId")
+  @ApiOperation({
+    summary:
+      "Checkout Git branch for a composer chat workspace (loopback + control token)",
+  })
   async selectBranch(
     @Req() request: FastifyRequest,
     @Headers("authorization") authorization: string | undefined,

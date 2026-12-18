@@ -520,6 +520,14 @@ function buildVarTypeMapping(bundles) {
       })
     }
 
+    const makeEnumRx =
+      /(?:^|[;,])\s*(?:(?:let|var|const)\s+)?([\w$]+)\s*=\s*[\w$.]+\.makeEnum\("([^"]+)"/g
+    while ((m = makeEnumRx.exec(content)) !== null) {
+      recordVarType(varToBundle, bundleKey, bundleId, m[1], m[2], {
+        position: m.index,
+      })
+    }
+
     // 策略 4: setEnumType 模式（enum 变量映射）
     // setEnumType(VarName, "pkg.EnumName", [...])
     const enumVarRx =
@@ -651,10 +659,14 @@ function extractBracketContent(source, startIdx) {
 function parseFieldObject(fieldStr) {
   const field = {}
 
-  // no
-  const noMatch = fieldStr.match(/\bno:\s*(\d+)/)
+  // no — Cursor sometimes minifies large tags as scientific notation (e.g. 1e3 → 1000).
+  // A plain \d+ match would truncate "1e3" to field number 1 and collide with no:1.
+  const noMatch = fieldStr.match(/\bno:\s*(\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|\d+)/)
   if (!noMatch) return null
-  field.fieldNumber = parseInt(noMatch[1])
+  field.fieldNumber = Number(noMatch[1])
+  if (!Number.isInteger(field.fieldNumber) || field.fieldNumber < 0) {
+    return null
+  }
 
   // name
   const nameMatch = fieldStr.match(/\bname:\s*"([^"]+)"/)
@@ -773,6 +785,25 @@ function extractMessages(bundles) {
   for (const bundle of bundles) {
     const content = bundle.content
 
+    // Cursor 3.24 emits factory descriptors instead of message classes.
+    const factoryRx = /\.makeMessageType\("([^"]+)",\s*(?:\(\)\s*=>\s*)?\[/g
+    let factory
+    while ((factory = factoryRx.exec(content)) !== null) {
+      if (schema.messages[factory[1]]) continue
+      const fieldsStr = extractBracketContent(
+        content,
+        factory.index + factory[0].length - 1
+      )
+      if (fieldsStr === null) continue
+      const fields = parseFieldList(fieldsStr)
+      schema.messages[factory[1]] = {
+        fields,
+        sourceBundle: bundle.basename,
+        sourcePosition: factory.index,
+        isEmpty: fields.length === 0,
+      }
+    }
+
     // 步骤 1: 找到所有 typeName 位置
     const typeNameRx = /typeName="([^"]+)"/g
     let m
@@ -837,12 +868,13 @@ function extractEnums(bundles) {
     const content = bundle.content
 
     // 模式: setEnumType(VarName, "pkg.EnumName", [{no:0,name:"VALUE"}, ...])
-    const enumRx = /setEnumType\((\w+)\s*,\s*"([^"]+)"\s*,\s*\[/g
+    const enumRx =
+      /(?:setEnumType\(([\w$]+)\s*,\s*|([\w$]+)\s*=\s*[\w$.]+\.makeEnum\()"([^"]+)"\s*,\s*\[/g
     let m
 
     while ((m = enumRx.exec(content)) !== null) {
-      const varName = m[1]
-      const fullName = m[2]
+      const varName = m[1] || m[2]
+      const fullName = m[3]
 
       // 如果已经提取了，跳过
       if (schema.enums[fullName]) continue
@@ -879,16 +911,132 @@ function extractEnums(bundles) {
 // ============================================================
 
 function extractServices(bundles) {
+  const namedKinds = {
+    Unary: "unary",
+    ServerStreaming: "server_streaming",
+    ClientStreaming: "client_streaming",
+    BiDiStreaming: "bidi_streaming",
+  }
+
   for (const bundle of bundles) {
     const content = bundle.content
+    const bundleKey = bundle.basename || bundle.path || "unknown"
+    const consumedMethodIndices = new Set()
 
-    // 步骤 1: 找到所有 method 定义的位置
+    // Index hoisted method definitions introduced in newer Cursor bundles:
+    //   kNc={name:"Run",I:WZ,O:Ux,kind:3}, ... , Thr={typeName:"agent.v1.AgentService",methods:{run:kNc,...}}
+    const hoistedMethodsByVar = new Map()
+    const hoistedMethodRx =
+      /(?:^|[,;\s({])([\w$]+)=(\{name:"([\w$]+)",I:([\w$]+(?:\.[\w$]+)*),O:([\w$]+(?:\.[\w$]+)*),kind:(\d+|[\w$]+\.(?:Unary|ServerStreaming|ClientStreaming|BiDiStreaming))\})/g
+    let hm
+    while ((hm = hoistedMethodRx.exec(content)) !== null) {
+      const varName = hm[1]
+      const objIndex = hm.index + hm[0].indexOf("{")
+      const entry = {
+        name: hm[3],
+        inputVar: hm[4],
+        outputVar: hm[5],
+        kindRaw: hm[6],
+        index: objIndex,
+      }
+      if (!hoistedMethodsByVar.has(varName)) {
+        hoistedMethodsByVar.set(varName, [])
+      }
+      hoistedMethodsByVar.get(varName).push(entry)
+    }
+
+    const resolveClosestHoistedMethod = (varName, beforeIndex) => {
+      const list = hoistedMethodsByVar.get(varName)
+      if (!list || list.length === 0) return null
+      let best = null
+      for (const candidate of list) {
+        if (candidate.index < beforeIndex) {
+          best = candidate
+        } else {
+          break
+        }
+      }
+      // Guard against matching an unrelated minified variable far away.
+      if (best && beforeIndex - best.index <= 200_000) {
+        return best
+      }
+      return null
+    }
+
+    // Keep adjacent services separate, even when the gap is under 500 bytes.
+    const serviceRx = /typeName:"([^"]+)",methods:\{/g
+    let service
+    while ((service = serviceRx.exec(content)) !== null) {
+      const start = service.index + service[0].length
+      let end = start
+      let depth = 1
+      while (end < content.length && depth) {
+        if (content[end] === "{") depth++
+        else if (content[end] === "}") depth--
+        end++
+      }
+      if (depth) throw new Error(`Truncated service ${service[1]}`)
+      const methodsBody = content.slice(start, end - 1)
+
+      const inlineMethodRx =
+        /\{name:"([\w$]+)",I:([\w$]+(?:\.[\w$]+)*),O:([\w$]+(?:\.[\w$]+)*),kind:(\d+|[\w$]+\.(?:Unary|ServerStreaming|ClientStreaming|BiDiStreaming))\}/g
+      const inlineMatches = [...methodsBody.matchAll(inlineMethodRx)]
+      let methods = []
+
+      if (inlineMatches.length > 0) {
+        methods = inlineMatches.map((m) => {
+          const absIdx = start + m.index
+          consumedMethodIndices.add(absIdx)
+          return {
+            name: m[1],
+            inputType: resolveVarInBundle(bundleKey, m[2], absIdx) || m[2],
+            outputType: resolveVarInBundle(bundleKey, m[3], absIdx) || m[3],
+            inputVar: m[2],
+            outputVar: m[3],
+            kind: METHOD_KINDS[m[4]] || namedKinds[m[4].split(".").at(-1)],
+          }
+        })
+      } else {
+        // Hoisted references inside `methods:{run:kNc,runSSE:wNc,...}`
+        const refRx = /[\w$]+:([\w$]+)/g
+        const seenMethodNames = new Set()
+        let ref
+        while ((ref = refRx.exec(methodsBody)) !== null) {
+          const hoisted = resolveClosestHoistedMethod(ref[1], service.index)
+          if (!hoisted) continue
+          consumedMethodIndices.add(hoisted.index)
+          if (seenMethodNames.has(hoisted.name)) continue
+          seenMethodNames.add(hoisted.name)
+          methods.push({
+            name: hoisted.name,
+            inputType:
+              resolveVarInBundle(bundleKey, hoisted.inputVar, hoisted.index) ||
+              hoisted.inputVar,
+            outputType:
+              resolveVarInBundle(bundleKey, hoisted.outputVar, hoisted.index) ||
+              hoisted.outputVar,
+            inputVar: hoisted.inputVar,
+            outputVar: hoisted.outputVar,
+            kind:
+              METHOD_KINDS[hoisted.kindRaw] ||
+              namedKinds[hoisted.kindRaw.split(".").at(-1)],
+          })
+        }
+      }
+
+      if (methods.length && !schema.services[service[1]]) {
+        schema.services[service[1]] = { methods, sourceBundle: bundle.basename }
+      }
+    }
+
+    // Legacy service layouts (only unclaimed method literals).
     const methodRx =
       /\{name:"([\w$]+)",I:([\w$]+(?:\.[\w$]+)*),O:([\w$]+(?:\.[\w$]+)*),kind:(\d+)\}/g
     let m
     const methodLocations = []
 
     while ((m = methodRx.exec(content)) !== null) {
+      if (consumedMethodIndices.has(m.index)) continue
       methodLocations.push({
         name: m[1],
         inputVar: m[2],
@@ -919,9 +1067,8 @@ function extractServices(bundles) {
       const firstIdx = group[0].index
       const before = content.substring(Math.max(0, firstIdx - 300), firstIdx)
       const tnMatch = before.match(/typeName:"([^"]+)"/)
-      const serviceName = tnMatch
-        ? tnMatch[1]
-        : `unknown_service_${Object.keys(schema.services).length}`
+      if (!tnMatch) continue
+      const serviceName = tnMatch[1]
 
       if (schema.services[serviceName]) continue
 

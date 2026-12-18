@@ -59,12 +59,10 @@ import {
   doesModelIdRequireExplicitThinkingSupport,
 } from "../shared/model-registry"
 import { stripSignatureBlocksFlat } from "../shared/normalize-for-api"
-import { isClaudeOAuthToken } from "./claude-code-instructions"
-import { applyClaudeDeviceProfileHeaders } from "./device-profile"
 import {
-  applyCcCliCloaking,
-  restoreOAuthToolNamesFromResponse,
-} from "./oauth-cloaking"
+  isClaudeOAuthToken,
+  looksLikeRealCcCliRequest,
+} from "./claude-code-client"
 import { appendOauthAccount, persistOauthRotation } from "./oauth-persistence"
 import {
   AnthropicOAuthError,
@@ -86,26 +84,7 @@ export interface AnthropicForwardHeaders {
   [key: string]: string | undefined
 }
 
-/**
- * Identifies which downstream client is calling the Anthropic backend so the
- * service can decide whether to apply Claude Code CLI-specific cloaking
- * (system prompt injection, cch billing-header signing, OAuth tool-name
- * remapping, etc.) without leaking those rewrites into the Cursor-native
- * protocol path.
- *
- * - "claude-code-cli": request originates from POST /v1/messages and is
- *   expected to mimic the real Claude Code CLI fingerprint when the
- *   underlying account uses an Anthropic OAuth access token.
- * - "cursor": request originates from the Cursor ConnectRPC stack. The
- *   Cursor protocol carries its own system prompt, tool naming, and
- *   user-agent identity and must NOT be cloaked as Claude Code CLI.
- * - "generic": internal callers (web_search server-tool, count_tokens
- *   probes, health checks) that have no client identity to preserve.
- *
- * The mode is currently propagated end-to-end as a structural seam; the
- * actual mode-specific shaping is layered on top in subsequent steps and
- * defaults to a no-op so existing behaviour is unchanged.
- */
+/** Downstream protocol ownership; official CLI requests retain their wire fields. */
 export type ClaudeApiClientMode = "claude-code-cli" | "cursor" | "generic"
 
 export interface ClaudeApiCallOptions {
@@ -132,6 +111,7 @@ export interface ClaudeApiCallOptions {
 interface ClaudeStreamShape {
   sawMessageStart: boolean
   sawMessageDelta: boolean
+  sawMessageStop: boolean
   upstreamErrorMessage?: string
   upstreamErrorRaised: boolean
 }
@@ -266,74 +246,6 @@ function headersToRecord(headers: Headers): Record<string, string> {
   return out
 }
 
-/**
- * Extract the CC CLI entrypoint name from a client User-Agent header.
- * Real Claude Code emits `claude-cli/<version> (<user_type>, <entrypoint>)`,
- * e.g. `(external, cli)` or `(external, vscode)`. Mirrors
- * `parseEntrypointFromUA` in CLIProxyAPI's claude_executor.go.
- */
-function deriveEntrypoint(
-  forwardHeaders?: AnthropicForwardHeaders
-): string | undefined {
-  const ua = forwardHeaders?.["user-agent"]?.trim()
-  if (!ua) return undefined
-  const start = ua.indexOf("(")
-  const end = ua.lastIndexOf(")")
-  if (start < 0 || end <= start) return undefined
-  const inner = ua.slice(start + 1, end)
-  const parts = inner.split(",").map((p) => p.trim())
-  if (parts.length < 2) return undefined
-  const candidate = parts[1] || ""
-  return candidate || undefined
-}
-
-/**
- * Map a CC CLI entrypoint to the `anthropic-client-platform` value real
- * Claude Code emits. Mirrors `function w9H()` in the v2.1.142 binary
- * (`switch(process.env.CLAUDE_CODE_ENTRYPOINT)`).
- *
- * Returning `claude_code_cli` for unknown / missing entrypoints matches
- * the upstream default branch (`case "cli": default:`), which keeps the
- * traffic firmly inside Anthropic's first-party CC bucket.
- */
-function deriveAnthropicClientPlatform(entrypoint?: string): string {
-  switch (entrypoint) {
-    case "claude-vscode":
-      return "claude_code_vscode"
-    case "remote":
-    case "remote_baku":
-    case "remote_desktop":
-    case "remote_mobile":
-      return "claude_code_remote"
-    case "sdk-cli":
-    case "sdk-ts":
-    case "sdk-py":
-      return "claude_code_sdk"
-    case "mcp":
-      return "claude_code_mcp"
-    case "claude-code-github-action":
-      return "claude_code_github_action"
-    case "local-agent":
-      return "claude_code_local_agent"
-    case "claude_in_slack":
-      return "claude_in_slack"
-    case "cli":
-    default:
-      return "claude_code_cli"
-  }
-}
-
-/**
- * Extract the optional `cc_workload` value from a custom forwarded
- * header. Mirrors `getWorkloadFromContext` in CLIProxyAPI.
- */
-function deriveWorkload(
-  forwardHeaders?: AnthropicForwardHeaders
-): string | undefined {
-  const value = forwardHeaders?.["x-cpa-claude-workload"]?.trim()
-  return value || undefined
-}
-
 interface ClaudeApiModelMapping {
   name: string
   alias?: string
@@ -466,94 +378,12 @@ const DEFAULT_PUBLIC_CLAUDE_MODEL_IDS = [
   "claude-3-5-haiku-20241022",
 ] as const
 
-const DEFAULT_FORWARDED_HEADERS: Record<string, string> = {
-  "anthropic-version": DEFAULT_ANTHROPIC_VERSION,
-  "anthropic-dangerous-direct-browser-access": "true",
-  "x-app": "cli",
-}
-
-/**
- * Required beta features that are unconditionally activated when the
- * CLI talks to api.anthropic.com under OAuth. Tracked against the
- * v2.1.142 binary (`/opt/homebrew/bin/claude`).
- *
- * The full beta surface in the binary's `getAllModelBetas` is much
- * larger (~30+ flags including `interleaved-thinking-2025-05-14`,
- * `context-1m-2025-08-07`, `token-efficient-tools-2025-02-19`, …) but
- * those are activated *conditionally* on model + per-request features.
- * We split the list so the unconditional set stays minimal:
- *
- *   - claude-code-20250219               (sticky: client identity)
- *   - oauth-2025-04-20                   (sticky: OAuth token grant)
- *   - context-management-2025-06-27      (sticky: server-side editing)
- *   - prompt-caching-scope-2026-01-05    (cache scope hints)
- *   - extended-cache-ttl-2025-04-11      (1h cache TTL)
- *   - structured-outputs-2025-12-15      (output schema enforcement)
- *   - fast-mode-2026-02-01               (Opus fast mode)
- *   - redact-thinking-2026-02-12         (thinking redaction)
- *   - mid-conversation-system-2026-04-07 (system-reminder injection)
- *
- * Conditional flags handled separately:
- *   - `interleaved-thinking-2025-05-14`  → only when thinking enabled
- *   - `context-1m-2025-08-07`            → only on 1M-context models
- *   - `token-efficient-tools-2025-02-19` → not unconditionally; v2.1.142
- *     still references it but only emits it on Sonnet 3.5/3.7 series.
- */
-const REQUIRED_BETA_FEATURES = [
-  "claude-code-20250219",
-  "oauth-2025-04-20",
-  "context-management-2025-06-27",
-  "prompt-caching-scope-2026-01-05",
-  "extended-cache-ttl-2025-04-11",
-  "structured-outputs-2025-12-15",
-  "fast-mode-2026-02-01",
-  "redact-thinking-2026-02-12",
-  "mid-conversation-system-2026-04-07",
-] as const
-
-/** Beta flag added only when the request opts into extended thinking. */
-const INTERLEAVED_THINKING_BETA = "interleaved-thinking-2025-05-14"
-
-/** Beta flag added only when the request targets a 1M-context model. */
-const CONTEXT_1M_BETA = "context-1m-2025-08-07"
-
-/**
- * Model name fragments that activate `context-1m-2025-08-07`. Matched
- * case-insensitively against the resolved upstream model id. Anthropic
- * rejects the flag for models that don't support it, so we keep the
- * list tight rather than always-on.
- */
-const CONTEXT_1M_MODEL_FRAGMENTS = ["claude-sonnet-4-5", "1m"] as const
-
-function modelSupports1MContext(model: string): boolean {
-  const lower = model.toLowerCase()
-  return CONTEXT_1M_MODEL_FRAGMENTS.some((fragment) => lower.includes(fragment))
-}
-
-function bodyEnablesThinking(
-  body: Record<string, unknown> | undefined
-): boolean {
-  if (!body) return false
-  const thinking = (body as { thinking?: unknown }).thinking
-  if (!thinking || typeof thinking !== "object") return false
-  return (thinking as { type?: unknown }).type === "enabled"
-}
-
-function bodyResolvedModel(
-  body: Record<string, unknown> | undefined
-): string | undefined {
-  if (!body) return undefined
-  const model = (body as { model?: unknown }).model
-  return typeof model === "string" ? model : undefined
-}
-const CACHE_EDITING_BETA_HEADER =
-  process.env.ANTHROPIC_CACHE_EDITING_BETA_HEADER?.trim() ||
-  process.env.CACHE_EDITING_BETA_HEADER?.trim() ||
-  ""
-
 const MODEL_DISCOVERY_TIMEOUT_MS = 8_000
 const MODEL_DISCOVERY_MAX_PAGES = 5
 const MODEL_DISCOVERY_TTL_MS = 15 * 60_000
+// Bounded process-local sticky map to keep multi-turn conversations on the
+// same Claude API account within a priority tier for Prompt Cache hits.
+const MAX_SESSION_ACCOUNT_BINDINGS = 1024
 
 import type { ProviderAdapter } from "../shared/provider-adapter.interface"
 import { PromptCacheBreakDetectionService } from "./prompt-cache-break-detection.service"
@@ -567,11 +397,32 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
   private forceModelPrefix = false
   private accountsConfigPath: string | null = null
   private accountStateStore: BackendAccountStateStore
-  private readonly sessionIdCache = new Map<string, string>()
   private readonly oauthLoginSessions = new Map<
     string,
     AnthropicOAuthLoginSession
   >()
+  private readonly sessionAccountBindings = new Map<string, string>()
+
+  private pruneSessionAccountBindingsForStateKey(stateKey: string): void {
+    for (const [bindingKey, boundStateKey] of this.sessionAccountBindings) {
+      if (boundStateKey === stateKey) {
+        this.sessionAccountBindings.delete(bindingKey)
+      }
+    }
+  }
+
+  private resolveStickySessionKey(
+    dto: CreateMessageDto,
+    options?: Pick<ClaudeApiCallOptions, "sessionId" | "agentId">
+  ): string | undefined {
+    const sessionId = options?.sessionId?.trim()
+    if (sessionId) {
+      const agentId = options?.agentId?.trim()
+      return agentId ? `${sessionId}::${agentId}` : sessionId
+    }
+    const conversationId = dto._conversationId?.trim()
+    return conversationId || undefined
+  }
 
   private normalizeMaxContextTokens(value: unknown): number | undefined {
     const parsed =
@@ -788,6 +639,7 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       if (freshKeys.has(account.stateKey)) return true
       // Remove stale file-sourced accounts
       removed++
+      this.pruneSessionAccountBindingsForStateKey(account.stateKey)
       this.logger.log(
         `[Hot-reload] Removed Claude API account: ${account.label || account.baseUrl}`
       )
@@ -972,7 +824,10 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
    */
   async countTokensUpstream(
     dto: Record<string, unknown>,
-    options: { clientMode: ClaudeApiClientMode }
+    options: {
+      clientMode: ClaudeApiClientMode
+      forwardHeaders?: AnthropicForwardHeaders
+    }
   ): Promise<{ input_tokens: number } | null> {
     const model = typeof dto.model === "string" ? dto.model : ""
     if (!model) return null
@@ -996,18 +851,15 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
         {
           applyPromptCaching: true,
           clientMode: options.clientMode,
+          forwardHeaders: options.forwardHeaders,
         }
       )
       const url = this.buildCountTokensUrl(account.baseUrl)
       const headers = this.buildHeadersForAccount(
         account,
         false,
-        {},
-        request.betas,
-        {
-          model: bodyResolvedModel(request.body),
-          thinkingEnabled: bodyEnablesThinking(request.body),
-        }
+        options.forwardHeaders ?? {},
+        request.betas
       )
       const fetchOptions: RequestInit & { dispatcher?: unknown } = {
         method: "POST",
@@ -1072,7 +924,11 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
   ): Promise<AnthropicResponse> {
     this.assertClaudePhysicalDispatch(dispatch, "Claude API message dispatch")
     const dto = dispatch.request
-    const candidate = await this.selectPreparedCandidate(dispatch)
+    const stickySessionKey = this.resolveStickySessionKey(dto, options)
+    const candidate = await this.selectPreparedCandidate(
+      dispatch,
+      stickySessionKey
+    )
     return this.executeMessageOnce(
       dto,
       candidate,
@@ -1092,7 +948,11 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
   ): AsyncGenerator<string, void, unknown> {
     this.assertClaudePhysicalDispatch(dispatch, "Claude API stream dispatch")
     const dto = dispatch.request
-    const candidate = await this.selectPreparedCandidate(dispatch)
+    const stickySessionKey = this.resolveStickySessionKey(dto, options)
+    const candidate = await this.selectPreparedCandidate(
+      dispatch,
+      stickySessionKey
+    )
     try {
       yield* this.executeStreamOnce(
         dto,
@@ -1319,9 +1179,13 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
   }
 
   private async selectPreparedCandidate(
-    dispatch: ProviderPhysicalDispatch<CreateMessageDto>
+    dispatch: ProviderPhysicalDispatch<CreateMessageDto>,
+    stickySessionKey?: string
   ): Promise<ClaudeApiCandidate> {
-    const candidate = this.nextCandidate(dispatch.attempt.model)
+    const candidate = this.nextCandidate(
+      dispatch.attempt.model,
+      stickySessionKey
+    )
     if (await this.prepareAccountToken(candidate.account)) {
       return candidate
     }
@@ -1432,18 +1296,13 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
     const request: {
       body: Record<string, unknown>
       betas: string[]
-      oauthToolReverseMap: Record<string, string>
     } = this.buildRequestBody(dto, candidate, clientMode, forwardHeaders)
     const url = this.buildMessagesUrl(candidate.account.baseUrl)
     const headers = this.buildHeadersForAccount(
       candidate.account,
       false,
       forwardHeaders,
-      request.betas,
-      {
-        model: bodyResolvedModel(request.body),
-        thinkingEnabled: bodyEnablesThinking(request.body),
-      }
+      request.betas
     )
 
     // Phase 1 of cache-break detection (see streaming counterpart for rationale).
@@ -1519,16 +1378,6 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
         requestLog,
         JSON.stringify(result, null, 2)
       )
-      // Restore client-side tool naming for OAuth-cloaked requests so the
-      // caller never sees the upstream-canonical TitleCase variants we
-      // sent on the wire.
-      const reverseMap: Record<string, string> = request.oauthToolReverseMap
-      if (Object.keys(reverseMap).length > 0) {
-        restoreOAuthToolNamesFromResponse(
-          result as unknown as Record<string, unknown>,
-          reverseMap
-        )
-      }
       this.markAccountHealthy(candidate.account, candidate.upstreamModel)
       this.recordClaudeApiUsage(
         candidate,
@@ -1574,20 +1423,13 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
     const request: {
       body: Record<string, unknown>
       betas: string[]
-      oauthToolReverseMap: Record<string, string>
     } = this.buildRequestBody(dto, candidate, clientMode, forwardHeaders)
-    const oauthToolReverseMap: Record<string, string> =
-      request.oauthToolReverseMap
     const url = this.buildMessagesUrl(candidate.account.baseUrl)
     const headers = this.buildHeadersForAccount(
       candidate.account,
       true,
       forwardHeaders,
-      request.betas,
-      {
-        model: bodyResolvedModel(request.body),
-        thinkingEnabled: bodyEnablesThinking(request.body),
-      }
+      request.betas
     )
 
     // Phase 1 of cache-break detection: snapshot the outbound prompt
@@ -1711,6 +1553,7 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       const streamShape: ClaudeStreamShape = {
         sawMessageStart: false,
         sawMessageDelta: false,
+        sawMessageStop: false,
         upstreamErrorMessage: undefined,
         upstreamErrorRaised: false,
       }
@@ -1728,23 +1571,20 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
             break
           }
 
-          buffer += decoder
-            .decode(value, { stream: true })
-            .replace(/\r\n/g, "\n")
+          buffer = (buffer + decoder.decode(value, { stream: true })).replace(
+            /\r\n/g,
+            "\n"
+          )
 
           let boundary = buffer.indexOf("\n\n")
           while (boundary !== -1) {
             const chunk = buffer.slice(0, boundary + 2)
             buffer = buffer.slice(boundary + 2)
-            // Single-pass: parse the SSE event once, then update
-            // stream-shape invariants, merge usage counters, and (when
-            // applicable) restore OAuth tool names. Returns the
-            // possibly-rewritten chunk.
+            // Observe usage and completion; forward event content unchanged.
             const restored = this.processClaudeStreamChunk(
               chunk,
               streamShape,
-              streamUsage,
-              oauthToolReverseMap
+              streamUsage
             )
             // Do not relay an upstream `event: error` as a successful Claude
             // frame. The public dispatch boundary converts this into a typed
@@ -1775,8 +1615,7 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
           const restored = this.processClaudeStreamChunk(
             trailing,
             streamShape,
-            streamUsage,
-            oauthToolReverseMap
+            streamUsage
           )
           if (
             streamShape.upstreamErrorMessage &&
@@ -1806,17 +1645,17 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
           )
         }
 
-        // Record wire-shape violations for diagnosis. The shared dispatcher
-        // owns the semantic acceptance barrier and will reject an
-        // envelope-only completion before it reaches a caller.
-        if (!streamShape.sawMessageStart) {
-          this.logger.warn(
-            "[Claude API] stream completed without message_start — upstream may be malformed"
-          )
-        }
-        if (!streamShape.sawMessageDelta) {
-          this.logger.warn(
-            "[Claude API] stream completed without message_delta — upstream may be malformed"
+        if (
+          !streamShape.sawMessageStart ||
+          !streamShape.sawMessageDelta ||
+          !streamShape.sawMessageStop
+        ) {
+          throw new BackendApiError(
+            "Claude API stream ended before a complete message",
+            {
+              backend: "claude-api",
+              statusCode: 502,
+            }
           )
         }
 
@@ -1995,43 +1834,7 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
     })
   }
 
-  /**
-   * Inspect a single SSE event chunk and update the wire-shape tracker so
-   * the caller can decide whether a stream is malformed before it commits
-   * bytes to the client.
-   *
-   * Tracks two structural invariants Claude Code CLI depends on:
-   *   - `message_start` event appears at least once
-   *   - `message_delta` event appears at least once
-   *
-   * Plus the explicit-error short circuit:
-   *   - `event: error` payloads are extracted into
-   *     `upstreamErrorMessage` so the caller can convert them into a
-   *     fall-back-eligible BackendApiError.
-   */
-  /**
-   * Single-pass per-chunk SSE handler for Anthropic streams.
-   *
-   * Replaces the historical three-pass pipeline
-   * (`observeClaudeStreamEvent` → `mergeClaudeStreamUsage` →
-   * `restoreOAuthToolNamesFromStreamChunk`) which each split the chunk
-   * by newline and ran `JSON.parse` independently. On a long stream
-   * those three parses were the dominant per-token CPU cost; merging
-   * them into a single parse roughly halves the per-chunk overhead.
-   *
-   * Side-effects (in order):
-   *   1. `state.sawMessageStart` / `state.sawMessageDelta` /
-   *      `state.upstreamErrorMessage` set when the matching event arrives.
-   *   2. `usage` token counters merged from `message_start.message.usage`
-   *      and `message_delta.usage`.
-   *   3. When `reverseMap` is non-empty and the event is a
-   *      `content_block_start` with a `tool_use` / `tool_reference`
-   *      block whose name is in the map, the block is renamed back to
-   *      the client-side spelling and the chunk is re-stringified.
-   *
-   * Returns the (possibly rewritten) chunk verbatim. Malformed JSON or
-   * missing data lines fall through with no mutation.
-   */
+  /** Observe stream termination and usage without rewriting client content. */
   private processClaudeStreamChunk(
     chunk: string,
     state: ClaudeStreamShape,
@@ -2041,12 +1844,10 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       cacheCreationInputTokens: number
       outputTokens: number
       webSearchRequests: number
-    },
-    reverseMap: Record<string, string>
+    }
   ): string {
     const lines = chunk.split("\n")
     let eventType = ""
-    let dataLineIdx = -1
     let dataLine = ""
 
     for (let i = 0; i < lines.length; i++) {
@@ -2054,7 +1855,6 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       if (line.startsWith("event:")) {
         eventType = line.slice(6).trim()
       } else if (line.startsWith("data:")) {
-        dataLineIdx = i
         dataLine = line.slice(5).trim()
       }
     }
@@ -2080,6 +1880,8 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       state.sawMessageStart = true
     } else if (payloadType === "message_delta") {
       state.sawMessageDelta = true
+    } else if (payloadType === "message_stop") {
+      state.sawMessageStop = true
     } else if (payloadType === "error") {
       const errorObj =
         payload.error && typeof payload.error === "object"
@@ -2113,41 +1915,6 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
           ? (payload.usage as Record<string, unknown>)
           : null
       if (u) mergeUsageInto(usage, u)
-    }
-
-    // ── 3. OAuth tool-name restore (only when there's anything to
-    //     restore — keeps real-CC pass-through path zero-cost). ────
-    if (
-      Object.keys(reverseMap).length > 0 &&
-      payloadType === "content_block_start"
-    ) {
-      const block =
-        payload.content_block && typeof payload.content_block === "object"
-          ? (payload.content_block as Record<string, unknown>)
-          : null
-      if (block) {
-        let mutated = false
-        if (block.type === "tool_use") {
-          const name = typeof block.name === "string" ? block.name : ""
-          const restored = reverseMap[name]
-          if (restored != null && restored !== name) {
-            block.name = restored
-            mutated = true
-          }
-        } else if (block.type === "tool_reference") {
-          const toolName =
-            typeof block.tool_name === "string" ? block.tool_name : ""
-          const restored = reverseMap[toolName]
-          if (restored != null && restored !== toolName) {
-            block.tool_name = restored
-            mutated = true
-          }
-        }
-        if (mutated && dataLineIdx >= 0) {
-          lines[dataLineIdx] = `data: ${JSON.stringify(payload)}`
-          return lines.join("\n")
-        }
-      }
     }
 
     return chunk
@@ -2198,20 +1965,6 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       .update("\0")
       .update(apiKey)
       .digest("hex")
-  }
-
-  /**
-   * Return a stable session id for an account. Real Claude Code CLI uses a
-   * single per-credential session id across requests within one process,
-   * so we lazily generate one and cache it in-memory keyed on the
-   * account's deterministic state key.
-   */
-  private getCachedSessionId(stateKey: string): string {
-    const cached = this.sessionIdCache.get(stateKey)
-    if (cached) return cached
-    const fresh = crypto.randomUUID()
-    this.sessionIdCache.set(stateKey, fresh)
-    return fresh
   }
 
   private normalizeBaseUrl(baseUrl?: string): string {
@@ -3145,8 +2898,15 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
     }
   }
 
-  private nextCandidate(model: string): ClaudeApiCandidate {
-    return this.selectCandidate(model, this.resolveCandidates(model))
+  private nextCandidate(
+    model: string,
+    stickySessionKey?: string
+  ): ClaudeApiCandidate {
+    return this.selectCandidate(
+      model,
+      this.resolveCandidates(model),
+      stickySessionKey
+    )
   }
 
   /**
@@ -3297,7 +3057,8 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
 
   private selectCandidate(
     model: string,
-    candidates: ClaudeApiCandidate[]
+    candidates: ClaudeApiCandidate[],
+    stickySessionKey?: string
   ): ClaudeApiCandidate {
     if (candidates.length === 0) {
       throw new Error(
@@ -3387,10 +3148,41 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       (left, right) => right - left
     )
     const selectedPool = availableByPriority.get(priorities[0]!) || []
+
+    const bindingKey = stickySessionKey
+      ? JSON.stringify([model, stickySessionKey])
+      : undefined
+    if (bindingKey) {
+      const boundStateKey = this.sessionAccountBindings.get(bindingKey)
+      if (boundStateKey) {
+        const stickyCandidate = selectedPool.find(
+          (candidate) => candidate.account.stateKey === boundStateKey
+        )
+        if (stickyCandidate) {
+          // Refresh LRU order and keep conversation on its bound account
+          this.sessionAccountBindings.delete(bindingKey)
+          this.sessionAccountBindings.set(bindingKey, boundStateKey)
+          return stickyCandidate
+        }
+      }
+    }
+
     const selected =
-      selectedPool[this.accountIndex % selectedPool.length] || selectedPool[0]
+      selectedPool[this.accountIndex % selectedPool.length] || selectedPool[0]!
     this.accountIndex = (this.accountIndex + 1) % Number.MAX_SAFE_INTEGER
-    return selected!
+
+    if (bindingKey) {
+      this.sessionAccountBindings.delete(bindingKey)
+      this.sessionAccountBindings.set(bindingKey, selected.account.stateKey)
+      if (this.sessionAccountBindings.size > MAX_SESSION_ACCOUNT_BINDINGS) {
+        const oldest = this.sessionAccountBindings.keys().next().value
+        if (oldest !== undefined) {
+          this.sessionAccountBindings.delete(oldest)
+        }
+      }
+    }
+
+    return selected
   }
 
   private buildRequestBody(
@@ -3401,9 +3193,8 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
   ): {
     body: Record<string, unknown>
     betas: string[]
-    oauthToolReverseMap: Record<string, string>
   } {
-    return this.buildUpstreamRequestPayload(
+    const request = this.buildUpstreamRequestPayload(
       dto as unknown as Record<string, unknown>,
       candidate.upstreamModel,
       candidate.account,
@@ -3413,6 +3204,18 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
         forwardHeaders,
       }
     )
+    // Anthropic-compatible upstreams may reject or even crash when Claude
+    // models omit `max_tokens`. Force a conservative default if the caller
+    // did not supply one.
+    if (
+      request.body.max_tokens == null ||
+      typeof request.body.max_tokens !== "number" ||
+      !Number.isFinite(request.body.max_tokens) ||
+      request.body.max_tokens <= 0
+    ) {
+      request.body.max_tokens = DEFAULT_MODEL_MAX_TOKENS
+    }
+    return request
   }
 
   private normalizeBetas(raw: unknown): string[] {
@@ -3436,150 +3239,50 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
     account: ClaudeApiAccount,
     stream: boolean,
     forwardHeaders: AnthropicForwardHeaders,
-    betas: string[],
-    requestContext?: {
-      /** Resolved upstream model id (lower-cased ok). */
-      model?: string
-      /** True iff the request opts into extended thinking. */
-      thinkingEnabled?: boolean
-    }
+    betas: string[]
   ): Record<string, string> {
     const headers: Record<string, string> = {
       "content-type": "application/json",
       accept: stream ? "text/event-stream" : "application/json",
-      ...DEFAULT_FORWARDED_HEADERS,
+      "anthropic-version": DEFAULT_ANTHROPIC_VERSION,
+      "user-agent": "agent-vibes",
     }
-
-    // Pin the Stainless device-profile headers (User-Agent, Stainless-Os,
-    // Stainless-Arch, Stainless-Package-Version, Stainless-Runtime-Version,
-    // etc.) to the canonical CC CLI baseline. Real Claude Code emits this
-    // full set on every request; missing or non-canonical values are a
-    // fingerprinting signal Anthropic uses to bucket third-party traffic.
-    applyClaudeDeviceProfileHeaders(headers)
-
-    if (stream) {
-      headers["accept-encoding"] = "identity"
-    }
-
     for (const [key, value] of Object.entries(forwardHeaders)) {
-      if (typeof value !== "string" || value.trim() === "") {
-        continue
+      if (typeof value === "string" && value.trim()) {
+        headers[key.toLowerCase()] = value.trim()
       }
-      headers[key.toLowerCase()] = value.trim()
     }
-
+    const forwardedBetas = this.normalizeBetas(headers["anthropic-beta"])
     if (account.headers) {
       for (const [key, value] of Object.entries(account.headers)) {
         headers[key.toLowerCase()] = value
       }
     }
-
-    // Build the beta header after all header sources are merged so custom
-    // account headers cannot accidentally erase required official betas.
-    const baseBetaStr =
-      headers["anthropic-beta"] ||
-      (this.shouldApplyOfficialAnthropicOptimizations(account)
-        ? REQUIRED_BETA_FEATURES.join(",")
-        : "")
-    const existingBetas = baseBetaStr
-      .split(",")
-      .map((v) => v.trim())
-      .filter(Boolean)
-    const betaSet = new Set(existingBetas)
-
-    if (this.shouldApplyOfficialAnthropicOptimizations(account)) {
-      for (const required of REQUIRED_BETA_FEATURES) {
-        betaSet.add(required)
-      }
-      // Conditional flags — match the v2.1.142 binary's per-request
-      // gating in `getAllModelBetas`. Adding them unconditionally is a
-      // mild fingerprint (and in some cases a 400 from the upstream).
-      if (requestContext?.thinkingEnabled) {
-        betaSet.add(INTERLEAVED_THINKING_BETA)
-      }
-      if (
-        requestContext?.model &&
-        modelSupports1MContext(requestContext.model)
-      ) {
-        betaSet.add(CONTEXT_1M_BETA)
-      }
-      if (CACHE_EDITING_BETA_HEADER) {
-        betaSet.add(CACHE_EDITING_BETA_HEADER)
-      }
+    const betaSet = new Set([
+      ...forwardedBetas,
+      ...this.normalizeBetas(headers["anthropic-beta"]),
+      ...betas,
+    ])
+    if (
+      this.isOfficialAnthropicBase(account.baseUrl) &&
+      isClaudeOAuthToken(account.apiKey)
+    ) {
+      betaSet.add("oauth-2025-04-20")
     }
+    if (betaSet.size) headers["anthropic-beta"] = [...betaSet].join(",")
+    else delete headers["anthropic-beta"]
 
-    // Merge betas extracted from the request body
-    for (const beta of betas) {
-      betaSet.add(beta)
-    }
-
-    if (betaSet.size > 0) {
-      headers["anthropic-beta"] = Array.from(betaSet).join(",")
-    } else {
-      delete headers["anthropic-beta"]
-    }
-
-    if (this.isOfficialAnthropicBase(account.baseUrl)) {
-      // v2.1.142's `BaseAnthropic.authHeaders()` switches on credential
-      // shape, not endpoint: OAuth access tokens (`sk-ant-oat...`) ride
-      // `Authorization: Bearer`, while Console API keys (`sk-ant-api03...`)
-      // ride `X-Api-Key`. Sending an OAuth token under `x-api-key` is a
-      // direct fingerprinting mismatch — Anthropic's ingress classifies
-      // by header name, then re-validates against the token prefix.
-      if (isClaudeOAuthToken(account.apiKey)) {
-        delete headers["x-api-key"]
-        headers.authorization = `Bearer ${account.apiKey}`
-      } else {
-        delete headers.authorization
-        headers["x-api-key"] = account.apiKey
-      }
+    if (
+      this.isOfficialAnthropicBase(account.baseUrl) &&
+      !isClaudeOAuthToken(account.apiKey)
+    ) {
+      delete headers.authorization
+      headers["x-api-key"] = account.apiKey
     } else {
       delete headers["x-api-key"]
       headers.authorization = `Bearer ${account.apiKey}`
     }
-
-    // Real Claude Code CLI emits a stable per-credential session id and a
-    // per-request UUID against api.anthropic.com. Forwarding our own values
-    // makes the request shape match CC CLI's; for third-party Claude
-    // endpoints we leave them off because not every provider tolerates
-    // unknown headers.
-    if (this.isOfficialAnthropicBase(account.baseUrl)) {
-      if (!headers["x-claude-code-session-id"]) {
-        headers["x-claude-code-session-id"] = this.getCachedSessionId(
-          account.stateKey
-        )
-      }
-      if (!headers["x-client-request-id"]) {
-        headers["x-client-request-id"] = crypto.randomUUID()
-      }
-      // `anthropic-client-platform` is set by every CC-internal call in
-      // v2.1.142 (`bY()` for /v1/code/* endpoints, the messages.create
-      // path via `defaultHeaders`). Value derives from the CLI entrypoint
-      // and is the canonical signal Anthropic's ingress uses to route
-      // first-party CC traffic. Mirror the v2.1.142 `w9H()` mapping.
-      if (!headers["anthropic-client-platform"]) {
-        headers["anthropic-client-platform"] = deriveAnthropicClientPlatform(
-          deriveEntrypoint(forwardHeaders)
-        )
-      }
-    }
-
-    // The Stainless SDK injects `X-Stainless-Helper-Method: stream` for
-    // every `messages.stream(...)` call (and the matching `beta.messages`
-    // helper). Non-stream requests do NOT carry this header. Real CC
-    // hits this code path on every interactive turn, so the header is a
-    // strong fingerprinting signal — its absence on a streamed request
-    // is detectable.
-    if (stream) {
-      headers["x-stainless-helper-method"] = "stream"
-    }
-
-    // Re-enforce identity encoding for streams after custom headers.
-    // Compressed SSE breaks the line scanner regardless of user preference.
-    if (stream) {
-      headers["accept-encoding"] = "identity"
-    }
-
+    if (stream) headers["accept-encoding"] = "identity"
     return headers
   }
 
@@ -3646,7 +3349,6 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
   ): {
     body: Record<string, unknown>
     betas: string[]
-    oauthToolReverseMap: Record<string, string>
   } {
     // `structuredClone` is V8-native and ~3-5× faster than the
     // historical `JSON.parse(JSON.stringify(...))` round-trip. The body
@@ -3656,21 +3358,20 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
     const raw = structuredClone(dto)
     const betas = this.normalizeBetas(raw.betas)
 
-    // Frontend-identity flag set at the /v1/messages entry
-    // (`looksLikeRealCcCliRequest`). Capture it before stripping: it is an
-    // internal field and MUST NOT be forwarded to the upstream Anthropic API
-    // as an unknown request key.
-    const clientIsClaudeCode = raw._clientIsClaudeCode === true
-
+    const clientIsClaudeCode =
+      options.clientMode === "claude-code-cli" &&
+      looksLikeRealCcCliRequest(raw, options.forwardHeaders)
+    // Bridge-owned request hints never belong to the upstream API contract.
     delete raw.betas
-    delete raw._conversationId
-    delete raw._contextTokenBudget
-    delete raw._pendingToolUseIds
-    delete raw._clientIsClaudeCode
+    for (const key of Object.keys(raw)) {
+      if (key.startsWith("_")) delete raw[key]
+    }
 
     raw.model = upstreamModel
-    raw.tools = this.normalizeClaudeTools(raw.tools)
-    raw.tool_choice = this.normalizeClaudeToolChoice(raw.tool_choice)
+    if (!clientIsClaudeCode) {
+      raw.tools = this.normalizeClaudeTools(raw.tools)
+      raw.tool_choice = this.normalizeClaudeToolChoice(raw.tool_choice)
+    }
     if (account.stripThinking) {
       delete raw.thinking
       delete raw.output_config
@@ -3689,17 +3390,6 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
         )
       }
     }
-    // Anthropic-compatible upstreams may reject or even crash when Claude
-    // models omit `max_tokens`. Force a conservative default if the caller
-    // did not supply one.
-    if (
-      raw.max_tokens == null ||
-      typeof raw.max_tokens !== "number" ||
-      !Number.isFinite(raw.max_tokens) ||
-      raw.max_tokens <= 0
-    ) {
-      raw.max_tokens = DEFAULT_MODEL_MAX_TOKENS
-    }
     if (!this.shouldApplyOfficialAnthropicOptimizations(account)) {
       // Provider-native context edits are part of the official Anthropic
       // messages surface.  Claude-compatible third-party providers commonly
@@ -3708,7 +3398,11 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       delete raw.context_management
     }
 
-    if (options.applyPromptCaching && !account.disablePromptCaching) {
+    if (
+      !clientIsClaudeCode &&
+      options.applyPromptCaching &&
+      !account.disablePromptCaching
+    ) {
       // Apply Anthropic-style cache_control breakpoints to every Claude
       // upstream by default. CLIProxyAPI gates this on the assumption that
       // virtually every Claude-compatible provider tolerates the field
@@ -3718,89 +3412,14 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       applyPromptCachingOptimizations(raw)
     }
 
-    // Forced language directive for non-CLI traffic (Cursor / generic
-    // callers). We deliberately skip `claude-code-cli`: that mode is
-    // cloaked by applyClientModeShaping below to match real Claude Code's
-    // wire shape, and mutating its system prompt would break the
-    // cloaking fingerprint. For cursor/generic the system prompt reaches
-    // the upstream verbatim, so this is the correct exactly-once chokepoint.
-    //
-    // The `skip` option additionally suppresses the directive whenever the
-    // FRONTEND is the real Claude Code client (regardless of routing
-    // clientMode): CC manages its own response/thinking language, and an
-    // injected directive only pollutes its thinking blocks. This mirrors the
-    // skip wired into every other backend adapter (Kiro / Google / Codex).
     if (options.clientMode !== "claude-code-cli") {
       raw.system = appendLanguageDirectiveToAnthropicSystem(
         raw.system,
         raw.messages,
-        { skip: clientIsClaudeCode }
+        { skip: dto._clientIsClaudeCode === true }
       )
     }
-
-    // Apply client-mode-specific cloaking. For Claude Code CLI traffic on
-    // an OAuth-secured Anthropic credential this rewrites system / tool /
-    // metadata blocks so the request matches real Claude Code's wire
-    // shape, and returns a per-request reverse tool-name map that the
-    // response path uses to restore client-side naming.
-    const oauthToolReverseMap = this.applyClientModeShaping(
-      raw,
-      account,
-      options.clientMode,
-      options.forwardHeaders
-    )
-
-    return {
-      body: raw,
-      betas,
-      oauthToolReverseMap,
-    }
-  }
-
-  /**
-   * Apply mode-specific request shaping.
-   *
-   * Returns the per-request OAuth tool-name reverse map so the streaming
-   * and non-streaming response paths can restore client-side naming. The
-   * map is empty when cloaking does not apply (Cursor caller, generic
-   * caller, non-OAuth credential, or model-exempt path).
-   *
-   * The branch keeps Cursor traffic untouched: Cursor callers always pass
-   * `clientMode: "cursor"`, which short-circuits cloaking entirely so
-   * Cursor's protocol-native system prompt and tool naming reach the
-   * upstream verbatim.
-   */
-  private applyClientModeShaping(
-    body: Record<string, unknown>,
-    account: ClaudeApiAccount,
-    clientMode: ClaudeApiClientMode,
-    forwardHeaders?: AnthropicForwardHeaders
-  ): Record<string, string> {
-    if (clientMode !== "claude-code-cli") {
-      return {}
-    }
-
-    if (!isClaudeOAuthToken(account.apiKey)) {
-      return {}
-    }
-
-    const model = typeof body.model === "string" ? body.model.toLowerCase() : ""
-    const modelExempt = model.startsWith("claude-3-5-haiku")
-
-    const result = applyCcCliCloaking(body, {
-      apiKey: account.apiKey,
-      enabled: true,
-      modelExempt,
-      entrypoint: deriveEntrypoint(forwardHeaders),
-      workload: deriveWorkload(forwardHeaders),
-      forwardHeaders,
-    })
-    if (result.passThrough) {
-      this.logger.debug(
-        "CC CLI cloaking: pass-through (request already looks like real Claude Code)"
-      )
-    }
-    return result.oauthToolReverseMap
+    return { body: raw, betas }
   }
 
   private normalizeClaudeTools(tools: unknown): unknown {
@@ -3944,6 +3563,7 @@ export class AnthropicApiService implements OnModuleInit, ProviderAdapter {
       message: this.buildErrorPreview(detail, 500),
       accountLabel: account.label,
     })
+    this.pruneSessionAccountBindingsForStateKey(account.stateKey)
     this.persistAccountStates()
   }
 

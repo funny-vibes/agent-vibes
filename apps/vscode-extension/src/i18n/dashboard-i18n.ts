@@ -157,6 +157,8 @@ const UI_EN: Record<string, string> = {
   "ch.sync.antigravityIde": "Sync Antigravity IDE",
   "ch.sync.antigravityTool": "Sync Antigravity Tool",
   "ch.sync.codexCli": "Sync Codex CLI",
+  "ch.sync.kiroIde": "Sync Kiro IDE",
+  "ch.sync.kiroCli": "Sync Kiro CLI",
   "ch.sync.cpa": "Sync CPA",
   "ch.sync.claude": "Sync Claude",
   "field.label": "Label",
@@ -184,6 +186,11 @@ const UI_EN: Record<string, string> = {
   "oauth.manualTab": "Manual Sync",
   "oauth.kiroBuilderIdTab": "Builder ID",
   "oauth.kiroApiKeyTab": "API Key",
+  "oauth.kiroJsonTab": "Import JSON",
+  "oauth.kiroJsonImport": "Import",
+  "field.kiroJson": "Account JSON",
+  "oauth.kiroJsonHelp":
+    'Paste an object with email, refreshToken, and provider (Google or GitHub). Arrays and {"accounts": [...]} are also supported.',
   "oauth.kiroLoginBtn": "Login Kiro IDE",
   "oauth.kiroBuilderIdTitle": "Sign in with AWS Builder ID (opens browser)",
   "oauth.kiroApiKeyHelp":
@@ -537,6 +544,8 @@ const UI_ZH: Record<string, string> = {
   "ch.sync.antigravityIde": "同步 Antigravity IDE",
   "ch.sync.antigravityTool": "同步 Antigravity 工具",
   "ch.sync.codexCli": "同步 Codex CLI",
+  "ch.sync.kiroIde": "同步 Kiro IDE",
+  "ch.sync.kiroCli": "同步 Kiro CLI",
   "ch.sync.cpa": "同步 CPA",
   "ch.sync.claude": "同步 Claude",
   "field.label": "名称",
@@ -562,6 +571,11 @@ const UI_ZH: Record<string, string> = {
   "oauth.manualTab": "手动同步",
   "oauth.kiroBuilderIdTab": "Builder ID",
   "oauth.kiroApiKeyTab": "API Key",
+  "oauth.kiroJsonTab": "JSON 导入",
+  "oauth.kiroJsonImport": "导入",
+  "field.kiroJson": "账号 JSON",
+  "oauth.kiroJsonHelp":
+    '粘贴包含 email、refreshToken 和 provider（Google 或 GitHub）的 JSON。也支持数组或 {"accounts": [...]} 格式。',
   "oauth.kiroLoginBtn": "登录 Kiro IDE",
   "oauth.kiroBuilderIdTitle": "使用 AWS Builder ID 登录（将打开浏览器）",
   "oauth.kiroApiKeyHelp":
@@ -866,10 +880,10 @@ export function translatePatchResetHint(
       "在捕获原始基线之前已应用部分校验和修改，一键还原当前不安全。",
   }
   const restorePrefix =
-    /^Restore (\d+) managed Cursor file\(s\) to the captured original baseline, then re-apply the repairs you still want\.$/
+    /^Restore (\d+) managed Cursor file\(s\) to the captured original baseline and turn off automatic re-apply\. Re-enable individual patches manually if you still want them\.$/
   const m = hint.match(restorePrefix)
   if (locale === "zh" && m) {
-    return `将 ${m[1]} 个已管理的 Cursor 文件还原到捕获的原始基线，然后按需重新应用仍需要的修复。`
+    return `将 ${m[1]} 个已管理的 Cursor 文件还原到捕获的原始基线，并关闭自动再应用。若仍需要某项修复，请手动重新开启。`
   }
   if (locale === "zh" && mapEnToZh[hint]) {
     return mapEnToZh[hint]
@@ -1144,7 +1158,7 @@ const SETTINGS_EN: SettingsCopy = {
     applyBridgeEndpoint: "Apply",
     updateBridgeEndpoint: "Update",
     applyIdleKiller: "Apply",
-    fixChecksumsLabel: "Fix Checksums Next",
+    fixChecksumsLabel: "Apply Fix",
     fixChecksumsDesc:
       "Ported from the Fix VSCode Checksums Next extension for manual Cursor checksum repair.",
   },
@@ -1307,7 +1321,7 @@ const SETTINGS_ZH: SettingsCopy = {
     applyBridgeEndpoint: "应用",
     updateBridgeEndpoint: "更新",
     applyIdleKiller: "应用",
-    fixChecksumsLabel: "Fix Checksums Next",
+    fixChecksumsLabel: "应用修复",
     fixChecksumsDesc:
       "源自 Fix VSCode Checksums Next，用于手动修复 Cursor 校验和",
   },

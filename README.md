@@ -156,7 +156,7 @@ Follow these steps in order:
 For the Cursor client side, a free account is enough. No paid Cursor plan is required.
 
 One-click download + install from [GitHub Releases](https://github.com/funny-vibes/agent-vibes/releases):
-Compatible Cursor version: `3.20.17`.
+Compatible Cursor version: `3.35.4`.
 
 #### macOS Apple Silicon
 
@@ -735,26 +735,26 @@ agent-vibes/
 
 ## API Endpoints
 
-The local bridge uses port `2026` by default.
+The local bridge uses port `2026` by default (Swagger UI at `/docs` when running from source). Set `BRIDGE_MODE=gateway` to run in pure API relay mode without Cursor protocol routes.
 
-| Path                                 | Method               | Purpose                                          |
-| ------------------------------------ | -------------------- | ------------------------------------------------ |
-| `/agent.v1.AgentService/Run`         | POST                 | Cursor Agent conversations and tool calls        |
-| `/v1/messages`                       | POST                 | Claude Code / Anthropic-compatible conversations |
-| `/v1/messages/count_tokens`          | POST                 | Request token counting                           |
-| `/v1/chat/completions`               | POST                 | OpenAI Chat-compatible conversations             |
-| `/v1/responses`                      | POST                 | OpenAI Responses-compatible conversations        |
-| `/v1/web-gpt/chat/completions`       | POST                 | GPT Web conversations                            |
-| `/v1/web-gpt/responses`              | POST                 | GPT Web Responses                                |
-| `/v1/images/generations`             | POST                 | Image generation                                 |
-| `/v1/images/edits`                   | POST                 | Reference-image editing                          |
-| `/v1/images/jobs/{id}`               | GET                  | Image job status and results                     |
-| `/v1/realtime/calls`                 | POST                 | Create a voice connection                        |
-| `/v1/realtime/calls/{id}`            | GET / PATCH / DELETE | Voice session status, binding, and cleanup       |
-| `/v1/realtime/files/{fileId}`        | GET                  | Download Web voice-generated files               |
-| `/v1/models`, `/v1/anthropic/models` | GET                  | Model lists                                      |
-| `/v1/web-gpt/models`                 | GET                  | GPT Web model list                               |
-| `/health`                            | GET                  | Service health check                             |
+<!-- markdownlint-disable MD060 -->
+
+| Domain         | Path                                                                                       | Method                    | Auth                                                     | Purpose                                                                   |
+| -------------- | ------------------------------------------------------------------------------------------ | ------------------------- | -------------------------------------------------------- | ------------------------------------------------------------------------- |
+| Cursor IDE     | `/agent.v1.AgentService/Run` (and `agent.v1.*` / `aiserver.v1.*`)                          | POST                      | Cursor client                                            | Cursor Agent BiDi stream, diff review, BugBot, and official passthrough   |
+| Anthropic      | `/v1/messages`, `/v1/messages/count_tokens`                                                | POST                      | `PROXY_API_KEY` (optional locally)                       | Claude Code / Anthropic-compatible chat & token counting                  |
+| OpenAI         | `/v1/chat/completions`, `/v1/responses`, `/v1/completions`                                 | POST                      | `PROXY_API_KEY` (optional locally)                       | OpenAI Chat, Responses, and legacy completions                            |
+| Images         | `/v1/images/generations`, `/v1/images/edits`, `/v1/images/jobs/{id}`                       | POST / GET                | `PROXY_API_KEY` (required)                               | Sync/async image generation & reference-image editing                     |
+| Audio          | `/v1/audio/transcriptions`, `/v1/audio/speech`                                             | POST                      | `PROXY_API_KEY` (required)                               | File STT (`multipart/form-data`) & TTS audio streaming                    |
+| Realtime Voice | `/v1/realtime/calls`, `/v1/realtime/calls/{id}`                                            | POST / GET / DELETE       | `PROXY_API_KEY` (required)                               | Codex WebRTC SDP voice calls (`gpt-live*`)                                |
+| Google Gemini  | `/v1beta/models`, `/v1[beta]/models/{model}:{method}`                                      | GET / POST                | `PROXY_API_KEY` (optional locally)                       | Gemini SDK `generateContent`, `streamGenerateContent`, `countTokens`      |
+| MCP            | `/mcp`, `/mcp/{token}`, `WS /mcp/agent`                                                    | GET / POST / WS           | `MCP_API_KEY` (required)                                 | Streamable HTTP MCP server & WebSocket editor relay                       |
+| Models         | `/v1/models`, `/v1/anthropic/models`                                                       | GET                       | `PROXY_API_KEY` (optional locally)                       | Unified model list (auto-adapts to Google format on `x-goog-api-key`)     |
+| Routing        | `/v1/routing/codex/availability`                                                           | GET                       | `PROXY_API_KEY` (required)                               | Cache-only Codex routing availability                                     |
+| Health & Ops   | `/health`, `/pool/*`, `/quota/*`, `/usage/*`, `/maintenance/clear-cache`, `/api/context/*` | GET / POST / DELETE       | `/health` public; others loopback or `PROXY_API_KEY`     | Health check, pool/quota/usage observability, cache & session context ops |
+| Local Control  | `/api/claude/*`, `/api/kiro/*`, `/api/antigravity/*`, `/api/agent-input/*`                 | GET / POST / PUT / DELETE | Direct loopback only (+ control token for `agent-input`) | Local IDE/CLI credential sync, OAuth flows, and workspace/branch control  |
+
+<!-- markdownlint-enable MD060 -->
 
 ## Tech Stack
 

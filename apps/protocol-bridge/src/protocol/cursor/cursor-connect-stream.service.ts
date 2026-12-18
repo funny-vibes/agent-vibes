@@ -1,3 +1,15 @@
+import { formatCursorComputerUseResult } from "./tools/cursor-local-result-details"
+import type { ComputerUseResult } from "../../gen/agent/v1_pb"
+import type { McpResult } from "../../gen/agent/v1_pb"
+import type { ShellOomKill } from "../../gen/agent/v1_pb"
+import {
+  formatCursorMcpResult,
+  applyCursorMcpRecovery,
+} from "./tools/cursor-mcp-result"
+import {
+  formatCursorReadDigest,
+  formatCursorShellOomKill,
+} from "./tools/cursor-local-result-details"
 import { getCodexModelProfile } from "../../llm/openai/codex-model-catalog"
 import { recordCodexRolloutMetadata } from "../../llm/openai/codex-projection-state"
 import { CursorCloudAttachmentError } from "./codec/cursor-attachment-reference"
@@ -254,7 +266,6 @@ import {
   type ProviderAttemptAbandonReason,
   type ProviderAttemptIdentity,
   type PreparedProviderRequest,
-  type ProviderRequestCandidate,
   ProviderAttemptCoordinator,
   type ProviderAttemptLifecycleHooks,
   type ProviderRequestPreparer,
@@ -263,7 +274,6 @@ import {
   decidePendingWorkLog,
   type PendingWorkLogState,
 } from "./pending-work-log-policy"
-import { ChatGptWebCursorBridge } from "../../llm/openai/chatgpt-web-cursor-bridge.service"
 import { SemanticSearchProviderService } from "./semantic-search-provider.service"
 import {
   parseCursorSseEvent,
@@ -318,6 +328,7 @@ import { CursorWireStore } from "./session/cursor-wire-store.service"
 import {
   getCursorUserMessageAction,
   projectCursorUserMessageAction,
+  projectCursorConversationHistory,
 } from "./session/cursor-history-projector"
 import {
   ExecDispatchStore,
@@ -893,17 +904,9 @@ interface BackendStreamOptions {
     prepared: PreparedProviderRequest
   ) => void
   abortSignal?: AbortSignal
-  /**
-   * What the user just typed, as the request parser read it.
-   *
-   * Only the ChatGPT Web path uses it, and only because it is the one backend
-   * where the conversation also exists somewhere else: its thread already
-   * holds the history, so a turn has to type this and nothing else.
-   * Reconstructing it from the projected messages does not work — Cursor packs
-   * a chat's turns into one user message as several text blocks, and what sits
-   * in front of them changes from turn to turn.
-   */
+  /** What the user just typed, as the request parser read it. */
   userPrompt?: string
+  controlContinuation?: boolean
   /** Owned by getBackendStream so iterator.return can cancel pending next(). */
   consumerCancellation?: { isCancelled: () => boolean }
   streamAbortBinding?: {
@@ -1296,6 +1299,8 @@ const BACKGROUND_TASK_RESULT_CONTINUATION_TEXT =
   "The background task finished. Its output has been added to the tool results above. Continue."
 
 interface ToolCompletedExtraData {
+  mcpNativeResult?: McpResult
+  computerUseNativeResult?: ComputerUseResult
   beforeContent?: string
   afterContent?: string
   editSuccess?: {
@@ -1312,10 +1317,13 @@ interface ToolCompletedExtraData {
     fileSize?: bigint | number
     truncated?: boolean
     rangeApplied?: boolean
+    sha256?: string
+    sizeBytes?: bigint | number
     relatedCursorRulePaths?: string[]
     relatedCursorRules?: Array<Record<string, unknown>>
   }
   shellResult?: {
+    oomKill?: ShellOomKill
     command?: string
     workingDirectory?: string
     stdout?: string
@@ -1400,6 +1408,7 @@ interface ToolCompletedExtraData {
     downloadPath?: string
     text?: string
     blob?: Uint8Array
+    metaJson?: string
   }
   writeShellStdinSuccess?: {
     shellId?: number
@@ -1422,6 +1431,7 @@ interface ToolCompletedExtraData {
   }
   askQuestionResult?: {
     resultCase: AskQuestionProjectionCase
+    interactionId?: string
     answers?: AskQuestionProjectionAnswer[]
     reason?: string
     errorMessage?: string
@@ -1975,7 +1985,6 @@ export class CursorConnectStreamService {
     private readonly toolUseSummary: ToolUseSummaryService,
     private readonly openaiCompatService: OpenaiCompatService,
     private readonly modelRouter: ModelRouterService,
-    private readonly chatGptWebCursor: ChatGptWebCursorBridge,
     private readonly kvStorageService: KvStorageService,
     private readonly contextManager: ContextManagerService,
     private readonly contextProjection: ContextProjectionService,
@@ -2345,6 +2354,8 @@ export class CursorConnectStreamService {
     conversationId: string,
     parsed: ParsedCursorRequest
   ): { toolCallId: string; payload: string } | undefined {
+    if (parsed.sessionUpdateScope === "partial")
+      this.sessionManager.getOrCreateSession(conversationId, parsed)
     const completion = parsed.agentControlAsyncAskCompletion
     const toolCallId =
       completion?.originalToolCallId || parsed.agentControlToolCallId || ""
@@ -3543,7 +3554,6 @@ export class CursorConnectStreamService {
       )
     }
     const mappedToolCallId = dispatch.toolCallId
-
     if (parsed.agentControlType === "execStreamClose") {
       this.logger.debug(
         `Exec stream close: id=${execNumericId}, mappedToolCallId=${mappedToolCallId || "(none)"}`
@@ -3734,6 +3744,10 @@ export class CursorConnectStreamService {
       ? rawReason.slice(0, 800)
       : "conversation cancelled by client"
 
+    const supersededByNextMessage = TURN_SUPERSEDING_CANCEL_REASONS.has(
+      safeReason.toLowerCase()
+    )
+
     // A compaction may be the only active turn for an otherwise idle
     // conversation. Cancel it through the same supervisor cascade as a chat
     // turn so the synthetic TurnHandle abort signal reaches the provider
@@ -3770,15 +3784,9 @@ export class CursorConnectStreamService {
     // The turn dies either way; what survives is what the conversation is
     // still waiting on. A superseding cancel leaves durable async questions
     // standing so the answer that follows it still has something to resolve.
-    const supersededByNextMessage = TURN_SUPERSEDING_CANCEL_REASONS.has(
-      safeReason.toLowerCase()
-    )
     const cancelledAsyncInteractions = supersededByNextMessage
       ? 0
       : this.asyncUserInteractions.cancelActive(conversationId, safeReason)
-    // A web turn outlives the provider request that started it, so stopping
-    // one is the only thing that closes the browser turn behind it.
-    this.chatGptWebCursor.release(conversationId, safeReason)
     this.logger.warn(
       `Cancel action received for conversation ${conversationId}: reason=${safeReason}, ` +
         `cancelledTurns=${cancelledTurnCount}, emittedExecAborts=${emittedExecAbortCount}, ` +
@@ -5937,35 +5945,6 @@ export class CursorConnectStreamService {
       throw new Error("Backend provider attempts require an owned AbortSignal")
     }
 
-    // chatgpt-web leaves this path immediately. It has no provider request to
-    // retry or fall back from: the turn lives in a browser tab that is already
-    // open, and one Cursor request reads one segment of it. Running it through
-    // the attempt machinery would re-prompt ChatGPT on every retry.
-    if (route.backend === "chatgpt-web") {
-      if (!turnConversationId) {
-        throw new Error("chatgpt-web requires a conversation-bound stream")
-      }
-      const prepared = await options.prepareProviderRequest(
-        route,
-        activeHintsForWebGpt(options),
-        {
-          scope: "chatgpt-web",
-          ordinal: 1,
-          backend: route.backend,
-          model: route.model,
-        },
-        attemptSignal
-      )
-      yield* this.chatGptWebCursor.stream({
-        conversationId: turnConversationId,
-        model: route.model,
-        newMessage: options.userPrompt,
-        thinkingLevel: thinkingLevelFromPreparedRequest(prepared),
-        promptBlocks: userTextBlocksFromPreparedRequest(prepared),
-        toolResults: toolResultsFromPreparedRequest(prepared),
-      })
-      return
-    }
     let emittedAny = false
     let buffer: string[] = []
     let activeHints: BackendStreamHints | undefined =
@@ -13196,13 +13175,6 @@ export class CursorConnectStreamService {
             throw new Error(
               "Codex compact must use the Codex context adapter and Responses compact endpoint."
             )
-          case "chatgpt-web":
-            // Compaction is a side call made while a turn is in flight, and the
-            // browser transport holds one tab for one turn. Summarising would
-            // have to queue behind the turn it is trying to shorten.
-            throw new Error(
-              "chatgpt-web cannot serve compaction; it has no side channel."
-            )
         }
       },
       acceptanceForValue: (_dispatch, event) =>
@@ -15103,6 +15075,13 @@ ${raw}
             )
           )
 
+          this.emitModelCallCompletedIfRequested(
+            session,
+            conversationId,
+            modelCallBaseId,
+            finalUsage
+          )
+
           if (
             providerTerminal?.status === "completed" &&
             providerTerminal.endTurn === false &&
@@ -15734,12 +15713,7 @@ ${raw}
     const family = definitionKey
       ? getCursorProjectionFamilyForDefinitionKey(definitionKey)
       : undefined
-    return (
-      family === "edit" ||
-      family === "delete" ||
-      family === "pi_edit" ||
-      family === "pi_write"
-    )
+    return family === "edit" || family === "delete"
   }
 
   private isEditToolInvocation(toolName: string): boolean {
@@ -17520,6 +17494,11 @@ ${raw}
     rawToolResultContent: string,
     toolResultState?: { status: ToolResultStatus; message?: string }
   ): void {
+    if (
+      (pendingToolCall.toolInput.digestOnly ??
+        pendingToolCall.toolInput.digest_only) === true
+    )
+      return
     const normalizedToolName = pendingToolCall.toolName.trim().toLowerCase()
     const normalizedHistoryToolName = (pendingToolCall.historyToolName || "")
       .trim()
@@ -18903,7 +18882,8 @@ ${raw}
       toolName === "run_terminal_command_v2" ||
       toolName === "client_side_tool_v2_run_terminal_command_v2" ||
       toolName === "shell" ||
-      toolName === "run_command"
+      toolName === "run_command" ||
+      toolName === "background_shell_spawn"
     const lintTool = toolName === "read_lints" || toolName === "fix_lints"
     const semanticTool =
       toolName === "semantic_search" ||
@@ -20115,6 +20095,8 @@ ${raw}
     ) {
       return undefined
     }
+
+    if ((input.digestOnly ?? input.digest_only) === true) return undefined
 
     const filePath = this.pickFirstWorkspacePathString(input, [
       "path",
@@ -25340,7 +25322,10 @@ ${raw}
     parsed: ParsedCursorRequest,
     streamId?: string
   ): Promise<boolean> {
-    const session = this.sessionManager.getSession(conversationId)
+    const session =
+      parsed.sessionUpdateScope === "partial"
+        ? this.sessionManager.getOrCreateSession(conversationId, parsed)
+        : this.sessionManager.getSession(conversationId)
     if (!session) return false
 
     const completions = parsed.agentControlBackgroundTaskCompletions || []
@@ -25349,6 +25334,10 @@ ${raw}
       parsed
     )
     const completionMessages: string[] = []
+    const systemReminder = renderCursorHookAdditionalContext(
+      parsed.agentControlSystemReminder || ""
+    )
+    if (systemReminder) completionMessages.push(systemReminder)
     const handledCompletions = new Set(
       completionPairs.map(({ completion }) => completion)
     )
@@ -30223,6 +30212,10 @@ ${raw}
             {
               askQuestionResult: {
                 resultCase: "async",
+                interactionId: this.pickFirstString(parsed.resultValue || {}, [
+                  "interactionId",
+                  "interaction_id",
+                ]),
               },
             }
           )
@@ -30525,6 +30518,19 @@ ${raw}
             undefined,
             "inline_tool_result",
             { prManagementResult: needsConfirmation }
+          )
+          break
+        }
+        case "read": {
+          const message = this.pickFirstString(value, ["message"]) || ""
+          await this.emitInlineToolResult(
+            conversationId,
+            toolCallId,
+            `[pr_management read] ${message || "ok"}`,
+            { status: "success" },
+            undefined,
+            "inline_tool_result",
+            { prManagementResult: { case: "read", message } }
           )
           break
         }
@@ -31328,6 +31334,7 @@ ${raw}
         {
           askQuestionResult: {
             resultCase: "async",
+            interactionId: toolCallId,
           },
         }
       )
@@ -31577,6 +31584,27 @@ ${raw}
     // attachments. Keep signatures in history; do not stream or persist the
     // raw thought text into Cursor's visible transcript.
     return backend === "google" || backend === "google-claude"
+  }
+
+  private emitModelCallCompletedIfRequested(
+    session: SessionRecord,
+    conversationId: string,
+    modelCallId: string,
+    usage: ContextUsageSnapshot | undefined
+  ): void {
+    if (!session.emitModelCallUsage || !usage) return
+    const id = modelCallId.trim()
+    if (!id) return
+    this.emit(
+      conversationId,
+      this.grpcService.createModelCallCompletedResponse({
+        modelCallId: id,
+        inputTokens: usage.inputTokens,
+        outputTokens: usage.outputTokens,
+        cacheReadTokens: usage.cachedInputTokens,
+        cacheWriteTokens: usage.cacheCreationInputTokens,
+      })
+    )
   }
 
   private shouldSuppressInternalToolLifecycleStarted(
@@ -33942,6 +33970,7 @@ ${raw}
     msToWait?: number
     backgroundReason?: number
     aborted?: boolean
+    oomKill?: ShellOomKill
   } | null {
     if (!toolResult.resultData || toolResult.resultData.length === 0) {
       return null
@@ -33985,6 +34014,7 @@ ${raw}
           abortReason: shellResult.value.abortReason,
           localExecutionTimeMs: shellResult.value.localExecutionTimeMs,
           aborted: shellResult.value.aborted,
+          oomKill: shellResult.value.oomKill,
           outputHead: shellResult.value.outputHead,
           outputTail: shellResult.value.outputTail,
           elidedChars: shellResult.value.elidedChars,
@@ -34155,7 +34185,7 @@ ${raw}
     // have raced.
     const registeredConversationIds = new Set<string>()
     const umbrellaHandle = spawned.handle
-    const registerSidecars = (cid: string) => {
+    const registerSidecars = (cid: string, passive = false) => {
       if (registeredConversationIds.has(cid)) return
       this.attachController(cid, controller)
       // The umbrella handle reflects the latest attachment so
@@ -34163,7 +34193,7 @@ ${raw}
       // emitted via `emit(cid, frame)` resolve to this BiDi. Older
       // attachments still have their own umbrella reachable through
       // their handle's outbound (preserved via ALS / TurnHandle).
-      this.umbrellaHandleByConversation.set(cid, umbrellaHandle)
+      if (!passive) this.umbrellaHandleByConversation.set(cid, umbrellaHandle)
       registeredConversationIds.add(cid)
     }
     const clearSidecars = () => {
@@ -36518,6 +36548,15 @@ ${raw}
       model: session.model,
       modelId: route.model,
       modelParams: this.buildCursorHookModelParams(session),
+      parentToolCallId: (() => {
+        const owner = this.turnContext.getStore()?.projectionOwner
+        return owner?.kind === "subagent"
+          ? this.subagentRunStore.getByExecutionTurnId(
+              ConversationId.of(session.conversationId),
+              this.turnContext.getStore()!.turnId
+            )?.parentToolCallId
+          : undefined
+      })(),
     }
   }
 
@@ -36745,6 +36784,7 @@ ${raw}
         durationMs: BigInt(Math.max(0, input.durationMs)),
         summary: input.summary,
         parentConversationId: input.session.conversationId,
+        childConversationId: input.run.agentId,
         messageCount: input.messageCount,
         toolCallCount: input.toolCallCount,
         errorMessage: input.errorMessage,
@@ -37323,6 +37363,22 @@ ${raw}
           resolver: parsed.cursorWire?.blobResolver,
           wireFrameRef,
         })
+        const trailing =
+          parsed.cursorWire?.userMessageActionTrailingHistory ?? []
+        if (trailing.length) {
+          const preceding = this.contextState
+            .getContextRecord(conversationId)!
+            .mainProjection.messages.map((message) => ({
+              role: message.message.role,
+              content: message.message.content,
+            }))
+          const tail = projectCursorConversationHistory(trailing, preceding)
+          this.contextState.appendCursorTrailingHistory(
+            conversationId,
+            tail.messages,
+            wireFrameRef
+          )
+        }
         for (const message of projection.messages) {
           const appended = this.contextState.appendGraphMessage(
             conversationId,
@@ -37516,6 +37572,8 @@ ${raw}
         this.getBackendStream(routableModelId(route), {
           maxOutputTokensOverride: streamOptions?.maxOutputTokensOverride,
           userPrompt: parsed.newMessage,
+          controlContinuation:
+            parsed.syntheticGraphInput?.kind === "control_notification",
           prepareProviderRequest: async (
             streamRoute,
             hints,
@@ -38402,10 +38460,7 @@ ${raw}
         },
         // An inline tool result carries no stream of its own — every deferred
         // tool answered through an InteractionQuery reaches here without one —
-        // so fall back to the stream the conversation is on. Codex never
-        // noticed the gap, since it only uses the binding to register an
-        // abort, but chatgpt-web reads the conversation out of it to find the
-        // browser turn and refused the continuation outright.
+        // so fall back to the stream the conversation is on.
         streamAbortBinding: (() => {
           const bindingStreamId =
             streamId ?? this.sessionStream.getCurrentStreamId(conversationId)
@@ -38584,6 +38639,13 @@ ${raw}
         }
         return true
       case "exit":
+        if (shellStream.event.value.oomKill)
+          this.sessionStream.appendBackgroundCommandOutput(
+            conversationId,
+            backgroundCommand.commandId,
+            "stderr",
+            formatCursorShellOomKill(shellStream.event.value.oomKill)
+          )
         this.sessionStream.setBackgroundCommandExit(
           conversationId,
           backgroundCommand.commandId,
@@ -38952,8 +39014,16 @@ ${raw}
         return
       }
 
-      const rawToolResultContent =
-        fullOutput || `Command completed with exit code ${exitCode}`
+      const oom =
+        shellStream.event.case === "exit"
+          ? shellStream.event.value.oomKill
+          : undefined
+      const rawToolResultContent = [
+        fullOutput || `Command completed with exit code ${exitCode}`,
+        formatCursorShellOomKill(oom),
+      ]
+        .filter(Boolean)
+        .join("\n")
       const historyShellToolResult = this.storeToolResultForHistory(
         conversationId,
         toolCallId,
@@ -39066,6 +39136,7 @@ ${raw}
           exitCwd,
           shellStream.event.case === "exit"
             ? {
+                oomKill: shellStream.event.value.oomKill,
                 outputLocation: shellStream.event.value.outputLocation,
                 abortReason: shellStream.event.value.abortReason,
                 localExecutionTimeMs:
@@ -39085,6 +39156,7 @@ ${raw}
           shellResult: {
             stdout: shellOutput?.stdout || "",
             stderr: shellOutput?.stderr || "",
+            oomKill: oom,
             exitCode,
           },
           toolResultState: {
@@ -40639,8 +40711,99 @@ ${raw}
                 fileSize: readResult.value.fileSize,
                 truncated: readResult.value.truncated,
                 rangeApplied: readResult.value.rangeApplied,
+                sha256: readResult.value.sha256,
+                sizeBytes: readResult.value.sizeBytes,
               },
             }
+          }
+        }
+        if (execMsg.message.case === "computerUseResult") {
+          const native = execMsg.message.value
+          extraData = { ...(extraData || {}), computerUseNativeResult: native }
+          const r = native.result
+          if (
+            (r.case === "success" || r.case === "error") &&
+            r.value.screenshot
+          ) {
+            const bytes = Buffer.from(
+              r.value.screenshot.replace(
+                /^data:image\/[a-zA-Z0-9.+-]+;base64,/,
+                ""
+              ),
+              "base64"
+            )
+            const mime = this.resolveDurableImageMediaType("", bytes)
+            if (mime)
+              toolResult.inlineGraphContent = [
+                { type: "text", text: toolResultContent },
+                {
+                  type: "image",
+                  source: {
+                    type: "base64",
+                    media_type: mime,
+                    data: bytes.toString("base64"),
+                  },
+                },
+              ]
+          }
+        }
+        if (execMsg.message.case === "mcpResult") {
+          const native = execMsg.message.value
+          extraData = { ...(extraData || {}), mcpNativeResult: native }
+          if (native.result.case === "success") {
+            const images: ContentBlock[] = native.result.value.content.flatMap(
+              (item) => {
+                if (item.content.case !== "image") return []
+                const mime = item.content.value.mimeType
+                if (
+                  ![
+                    "image/png",
+                    "image/jpeg",
+                    "image/gif",
+                    "image/webp",
+                  ].includes(mime)
+                )
+                  return []
+                return [
+                  {
+                    type: "image" as const,
+                    source: {
+                      type: "base64" as const,
+                      media_type: mime as
+                        | "image/png"
+                        | "image/jpeg"
+                        | "image/gif"
+                        | "image/webp",
+                      data: Buffer.from(item.content.value.data).toString(
+                        "base64"
+                      ),
+                    },
+                  },
+                ]
+              }
+            )
+            if (images.length)
+              toolResult.inlineGraphContent = [
+                { type: "text", text: toolResultContent },
+                ...images,
+              ]
+          }
+          const owner =
+            resolveMcpToolDefinition(
+              session.mcpToolDefs,
+              pendingToolCall.toolName
+            ) ??
+            resolveMcpToolDefinition(
+              session.mcpToolDefs,
+              String(pendingToolCall.toolInput.name ?? "")
+            )
+          const r = native.result
+          if (owner && (r.case === "error" || r.case === "toolNotFound")) {
+            session.mcpToolDefs = applyCursorMcpRecovery(
+              session.mcpToolDefs ?? [],
+              owner,
+              r.value.recovery
+            )
           }
         }
         if (execMsg.message.case === "lsResult") {
@@ -40944,6 +41107,7 @@ ${raw}
             extraData = {
               ...(extraData || {}),
               readMcpResourceSuccess: {
+                metaJson: successValue.metaJson,
                 uri: successValue.uri,
                 name: successValue.name,
                 description: successValue.description,
@@ -41682,6 +41846,17 @@ ${raw}
       const msgCase = execMsg.message.case
       if (!msgCase) return undefined
 
+      if (
+        msgCase === "mcpResult" &&
+        execMsg.message.value.result.case === "success"
+      ) {
+        return {
+          status: execMsg.message.value.result.value.isError
+            ? "error"
+            : "success",
+        }
+      }
+
       if (msgCase === "shellResult") {
         const shellCase = execMsg.message.value.result.case
         switch (shellCase) {
@@ -41868,6 +42043,12 @@ ${raw}
         this.logger.warn(`ExecClientMessage.message.case 未设置，回退文本`)
         return toolResult.resultData.toString("utf-8")
       }
+
+      if (msgCase === "mcpResult")
+        return formatCursorMcpResult(execMsg.message.value)
+
+      if (msgCase === "computerUseResult")
+        return formatCursorComputerUseResult(execMsg.message.value)
 
       // ──── Shell Result ────
       if (msgCase === "shellResult") {
@@ -42125,6 +42306,8 @@ ${raw}
       const output: string[] = []
       if (v.stdout) output.push(v.stdout)
       if (v.stderr) output.push(`[stderr] ${v.stderr}`)
+      const oom = formatCursorShellOomKill(v.oomKill)
+      if (oom) output.push(oom)
       if (output.length > 0) return output.join("\n")
       const truncated = this.formatTruncatedShellOutput(v)
       if (truncated) return truncated
@@ -42189,7 +42372,13 @@ ${raw}
     const e = stream.event
     if (e.case === "stdout") return e.value.data || ""
     if (e.case === "stderr") return `[stderr] ${e.value.data || ""}`
-    if (e.case === "exit") return `[exit] code=${e.value.code ?? 0}`
+    if (e.case === "exit")
+      return [
+        `[exit] code=${e.value.code ?? 0}`,
+        formatCursorShellOomKill(e.value.oomKill),
+      ]
+        .filter(Boolean)
+        .join("\n")
     if (e.case === "start") return "[shell started]"
     if (e.case === "rejected") return "[shell rejected]"
     if (e.case === "permissionDenied") return "[permission denied]"
@@ -42204,6 +42393,8 @@ ${raw}
     const r = result.result
     if (r.case === "success") {
       const v = r.value
+      const digest = formatCursorReadDigest(v)
+      if (digest) return digest
       // ReadSuccess 有 oneof output: content (string) | data (bytes)
       if (v.output?.case === "content" && v.output.value) {
         this.logger.debug(
@@ -44263,131 +44454,4 @@ function flattenAssistantTurnBlocks(
     }
   }
   return out
-}
-
-/**
- * The prompt for a ChatGPT turn.
- *
- * A browser turn is one composer submission, so the conversation Cursor built
- * is folded into a single message. Only the newest user text matters on a
- * resume — the browser turn still holds everything before it.
- */
-/**
- * Everything the user has said in this conversation, one block per thing.
- *
- * Not joined here, because the caller has to decide how much of it to send:
- * the conversation also lives on chatgpt.com, so a turn continuing an existing
- * thread must type only what that thread has not heard yet. Cursor packs the
- * history into whatever shape it likes — the second turn of a chat arrives as
- * a single user message holding both turns' text as separate blocks — so the
- * blocks are what to count, not the messages.
- */
-function userTextBlocksFromPreparedRequest(
-  prepared: ProviderRequestCandidate
-): string[] {
-  if (prepared.kind !== "standard") return []
-  const blocks: string[] = []
-  for (const message of prepared.request.messages ?? []) {
-    if (message.role !== "user") continue
-    const content = message.content
-    if (typeof content === "string") {
-      const text = content.trim()
-      if (text) blocks.push(text)
-      continue
-    }
-    if (!Array.isArray(content)) continue
-    for (const block of content) {
-      if (
-        block &&
-        typeof block === "object" &&
-        (block as { type?: string }).type === "text" &&
-        typeof (block as { text?: unknown }).text === "string"
-      ) {
-        const text = (block as { text: string }).text.trim()
-        if (text) blocks.push(text)
-      }
-    }
-  }
-  return blocks
-}
-
-/**
- * Tool outcomes Cursor is returning for the previous segment.
- *
- * Each one releases an MCP request that has been holding ChatGPT's connector
- * open since the tool was asked for.
- */
-function toolResultsFromPreparedRequest(prepared: ProviderRequestCandidate): {
-  toolCallId: string
-  result: { content: { type: "text"; text: string }[] }
-}[] {
-  if (prepared.kind !== "standard") return []
-  const results: {
-    toolCallId: string
-    result: { content: { type: "text"; text: string }[] }
-  }[] = []
-  for (const message of prepared.request.messages ?? []) {
-    const content = message.content
-    if (!Array.isArray(content)) continue
-    for (const block of content) {
-      if (!block || typeof block !== "object") continue
-      const typed = block as {
-        type?: string
-        tool_use_id?: string
-        content?: unknown
-      }
-      if (typed.type !== "tool_result" || !typed.tool_use_id) continue
-      results.push({
-        toolCallId: typed.tool_use_id,
-        result: {
-          content: [{ type: "text", text: flattenToolResult(typed.content) }],
-        },
-      })
-    }
-  }
-  return results
-}
-
-function flattenToolResult(content: unknown): string {
-  if (typeof content === "string") return content
-  if (!Array.isArray(content)) return ""
-  return content
-    .map((block) =>
-      block &&
-      typeof block === "object" &&
-      typeof (block as { text?: unknown }).text === "string"
-        ? (block as { text: string }).text
-        : ""
-    )
-    .filter(Boolean)
-    .join("\n")
-}
-
-/** Hints carried into the single chatgpt-web attempt. */
-/**
- * The effort Cursor asked for, as the backend-agnostic pipeline recorded it.
- *
- * `_thinkingIntent` is where Cursor's thinking semantics are captured before
- * any backend sees them, so reading it here keeps the web path on the same
- * answer every other backend gets. A turn that expressed no preference leaves
- * the model's own default alone.
- */
-function thinkingLevelFromPreparedRequest(
-  prepared: ProviderRequestCandidate
-): string | undefined {
-  if (prepared.kind !== "standard") return undefined
-  const intent = prepared.request._thinkingIntent
-  if (!intent) return undefined
-  if (intent.mode === "explicit_effort" || intent.mode === "adaptive") {
-    return intent.effort
-  }
-  return undefined
-}
-
-function activeHintsForWebGpt(
-  options: BackendStreamOptions
-): BackendStreamHints | undefined {
-  return options.maxOutputTokensOverride
-    ? { maxOutputTokensOverride: options.maxOutputTokensOverride }
-    : undefined
 }

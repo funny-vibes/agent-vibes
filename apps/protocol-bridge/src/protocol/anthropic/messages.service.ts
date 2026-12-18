@@ -4,6 +4,7 @@ import * as crypto from "crypto"
 import { type ContextAttachmentSnapshot } from "../../context"
 import { AnthropicApiService } from "../../llm/anthropic/anthropic-api.service"
 import { KiroService } from "../../llm/aws/kiro.service"
+import { projectAnthropicRequestForKiro } from "../../llm/aws/anthropic-request"
 import { GoogleModelCacheService } from "../../llm/google/google-model-cache.service"
 import { GoogleService } from "../../llm/google/google.service"
 import {
@@ -25,7 +26,6 @@ import {
   getCodexPublicModelIds,
   getPublicModelMetadata,
   resolveCloudCodeModel,
-  WEB_GPT_CURSOR_DISPLAY_MODELS,
 } from "../../llm/shared/model-registry"
 import {
   type BackendType,
@@ -482,7 +482,8 @@ export class MessagesService implements OnModuleInit {
 
   private prepareDtoForRoute(
     dto: CreateMessageDto,
-    route: ModelRouteResult
+    route: ModelRouteResult,
+    forwardHeaders?: Record<string, string>
   ): CreateMessageDto {
     const routedDto = {
       ...dto,
@@ -490,6 +491,14 @@ export class MessagesService implements OnModuleInit {
       _requestedModel: dto._requestedModel || dto.model,
     }
 
+    if (route.backend === "kiro") {
+      return projectAnthropicRequestForKiro(
+        routedDto,
+        dto._clientIsClaudeCode
+          ? forwardHeaders?.["x-claude-code-session-id"]
+          : undefined
+      )
+    }
     return this.isGoogleBackend(route)
       ? this.prepareForGoogle(routedDto)
       : routedDto
@@ -568,13 +577,12 @@ export class MessagesService implements OnModuleInit {
 
     if (route.backend === "kiro") {
       this.logger.log(`[ROUTE] Kiro backend | model: ${route.model}`)
-      const request = this.prepareKiroDtoForClaudeCli(dto)
       return runProviderPhysicalDispatch({
         plan: {
           scope: `cc:messages:${crypto.randomUUID()}`,
           backend: "kiro",
           model: route.model,
-          request,
+          request: dto,
         },
         execute: (dispatch) => this.kiroService.sendClaudeMessage(dispatch),
       })
@@ -650,7 +658,7 @@ export class MessagesService implements OnModuleInit {
         )
       }
 
-      const routedDto = this.prepareDtoForRoute(dto, route)
+      const routedDto = this.prepareDtoForRoute(dto, route, forwardHeaders)
       this.assertWithinBackendCapacity(routedDto, route)
       // Backend errors (including class=context_length_exceeded that
       // the preflight or the upstream may surface) flow through the
@@ -697,22 +705,6 @@ export class MessagesService implements OnModuleInit {
       }
 
       throw error
-    }
-  }
-
-  private prepareKiroDtoForClaudeCli(dto: CreateMessageDto): CreateMessageDto {
-    if (!dto.system) return dto
-
-    // POST /v1/messages is the Claude Code CLI/Anthropic-compatible entry.
-    // Claude Code already sends its own harness prompt in `system`. Kiro has
-    // no native system field, so the Kiro translator would otherwise wrap that
-    // prompt into userInputMessage.content as `--- SYSTEM PROMPT --- ...`,
-    // which the model correctly treats as external prompt-injection-like text.
-    // Cursor's Kiro path does not go through this service and keeps its own
-    // protocol/system projection unchanged.
-    return {
-      ...dto,
-      system: undefined,
     }
   }
 
@@ -763,13 +755,12 @@ export class MessagesService implements OnModuleInit {
       this.logger.log(
         `[ROUTE] Kiro backend | model: ${route.model} | stream: true`
       )
-      const request = this.prepareKiroDtoForClaudeCli(dto)
       yield* runProviderPhysicalDispatchStream({
         plan: {
           scope: `cc:messages:${crypto.randomUUID()}`,
           backend: "kiro",
           model: route.model,
-          request,
+          request: dto,
         },
         execute: (dispatch) =>
           this.kiroService.sendClaudeMessageStream(dispatch),
@@ -888,7 +879,7 @@ export class MessagesService implements OnModuleInit {
         )
       }
 
-      const routedDto = this.prepareDtoForRoute(dto, route)
+      const routedDto = this.prepareDtoForRoute(dto, route, forwardHeaders)
       this.assertWithinBackendCapacity(routedDto, route)
       // Backend errors flow through the catch below into either a
       // cross-backend fallback or a spec-compliant Anthropic envelope
@@ -1018,14 +1009,17 @@ export class MessagesService implements OnModuleInit {
    *
    * Reference: https://docs.anthropic.com/en/api/messages-count-tokens
    */
-  async countTokens(dto: CountTokensDto): Promise<{ input_tokens: number }> {
+  async countTokens(
+    dto: CountTokensDto,
+    forwardHeaders?: Record<string, string>
+  ): Promise<{ input_tokens: number }> {
     this.logger.log(`Count tokens request for model: ${dto.model}`)
 
     // ── Upstream first ──
     try {
       const upstreamResult = await this.anthropicApiService.countTokensUpstream(
         dto as unknown as Record<string, unknown>,
-        { clientMode: "claude-code-cli" }
+        { clientMode: "claude-code-cli", forwardHeaders }
       )
       if (upstreamResult) {
         this.logger.debug(
@@ -1256,6 +1250,16 @@ export class MessagesService implements OnModuleInit {
     const resolveAdvertisedWindow = (modelId: string): number | undefined => {
       const candidates: BackendType[] = []
       const resolved = resolveCloudCodeModel(modelId)
+      if (resolved?.family === "gpt") {
+        // Do not assign a Codex limit to a model that can fall back to another
+        // backend with an independently configured, potentially smaller window.
+        if (
+          !this.codexService.supportsModel(modelId) ||
+          this.openaiCompatService.isAvailable()
+        )
+          return undefined
+        return resolved.codex?.contextTokenLimit
+      }
       if (
         resolved &&
         resolved.family === "claude" &&
@@ -1269,8 +1273,7 @@ export class MessagesService implements OnModuleInit {
         )
       }
       if (canRouteViaKiro(modelId)) candidates.push("kiro")
-      // GPT family handled separately — it doesn't use the BackendCapability
-      // window since codex / openai-compat have their own per-model caps.
+      // Non-GPT families use the declared backend capability window.
       if (candidates.length === 0) return undefined
       let best = 0
       for (const backend of candidates) {
@@ -1369,22 +1372,6 @@ export class MessagesService implements OnModuleInit {
           addModel(modelId, "openai")
         }
       }
-    }
-
-    // ChatGPT Web models are advertised unconditionally, and deliberately not
-    // through isModelAdvertisable: that gate asks whether Codex serves the id,
-    // and the interesting ones here (the *-pro tier) have no Codex equivalent
-    // at all. The route is opt-in by name, and an unconfigured deployment
-    // already answers with a specific error rather than a silent failure.
-    for (const model of WEB_GPT_CURSOR_DISPLAY_MODELS) {
-      modelMap.set(model.name, {
-        id: model.name,
-        object: "model",
-        created_at: now,
-        owned_by: "openai",
-        type: "model",
-        display_name: model.displayName,
-      })
     }
 
     const data = Array.from(modelMap.values()).sort((left, right) => {

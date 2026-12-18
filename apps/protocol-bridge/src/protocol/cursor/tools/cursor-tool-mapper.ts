@@ -94,10 +94,20 @@ const CURSOR_TOOL_DEFINITIONS: Record<string, AnthropicTool> = {
     input_schema: {
       type: "object",
       properties: {
+        digest_only: {
+          type: "boolean",
+          description:
+            "Return the SHA-256 and byte size of the read content without returning that content.",
+        },
         path: {
           type: "string",
           description:
             "The path to the file to read (MUST be a file, not a directory)",
+        },
+        max_chars: {
+          type: "number",
+          description:
+            "Optional maximum number of characters Cursor should return from the file.",
         },
       },
       required: ["path"],
@@ -111,6 +121,11 @@ const CURSOR_TOOL_DEFINITIONS: Record<string, AnthropicTool> = {
     input_schema: {
       type: "object",
       properties: {
+        digest_only: {
+          type: "boolean",
+          description:
+            "Return the SHA-256 and byte size of the read content without returning that content.",
+        },
         path: {
           type: "string",
           description:
@@ -118,6 +133,11 @@ const CURSOR_TOOL_DEFINITIONS: Record<string, AnthropicTool> = {
         },
         start_line: { type: "number", description: "Start line (1-indexed)" },
         end_line: { type: "number", description: "End line (1-indexed)" },
+        max_chars: {
+          type: "number",
+          description:
+            "Optional maximum number of characters Cursor should return from the file.",
+        },
       },
       required: ["path"],
     },
@@ -1727,6 +1747,15 @@ const CURSOR_TOOL_DEFINITIONS: Record<string, AnthropicTool> = {
     input_schema: {
       type: "object",
       properties: {
+        screenshot_settle_ms: {
+          type: "integer",
+          description: "Wait time before capturing the screenshot.",
+        },
+        settle_until_stable: {
+          type: "boolean",
+          description: "Wait for a stable screenshot after the actions.",
+        },
+        bind_unmapped_characters: { type: "boolean" },
         actions: {
           type: "array",
           description: "Computer-use action list",
@@ -2166,7 +2195,6 @@ export function isCursorBuiltInToolAllowed(
 
 export type CursorProtocolProjectionCapability =
   | "regular_grep"
-  | "pi_grep"
   | "apply_agent_diff"
 
 export interface CursorProtocolProjectionDecision {
@@ -2178,7 +2206,7 @@ export interface CursorProtocolProjectionDecision {
 /**
  * Gate projections at the Cursor protocol boundary. In particular, Codex's
  * freeform apply_patch is a runtime-native custom tool, not a Cursor
- * ApplyAgentDiff or PI edit payload.
+ * ApplyAgentDiff payload.
  */
 export function getCursorProtocolProjectionDecision(
   toolName: string
@@ -2193,9 +2221,6 @@ export function getCursorProtocolProjectionDecision(
     exactToolName === "CLIENT_SIDE_TOOL_V2_RIPGREP_RAW_SEARCH"
   ) {
     return { allowed: true, capability: "regular_grep" }
-  }
-  if (exactToolName === "pi_grep") {
-    return { allowed: true, capability: "pi_grep" }
   }
   if (
     exactToolName === "apply_agent_diff" ||

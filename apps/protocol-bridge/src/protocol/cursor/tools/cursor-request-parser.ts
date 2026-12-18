@@ -1,3 +1,4 @@
+import { ResumeActionSchema } from "../../../gen/agent/v1_pb"
 import {
   normalizeCursorSystemPromptSpec,
   readCursorProtocolSessionState,
@@ -103,6 +104,8 @@ import { getEffectiveCursorUserMessageAction } from "./subscription-notification
 
 const CURSOR_UINT32_MAX = 0xffff_ffff
 
+const AUTO_LANG_RULE_PATTERN = /^Always respond in [A-Za-z-]+$/i
+
 function mergeSkillOptions(
   ...options: Array<SkillOptions | undefined>
 ): SkillOptions | undefined {
@@ -182,6 +185,7 @@ export interface ParsedToolResult {
       transcriptPath?: string
     }
     askQuestionResult?: {
+      interactionId?: string
       resultCase: "success" | "async" | "rejected" | "error"
       answers?: Array<{
         questionId?: string
@@ -276,6 +280,7 @@ export interface ParsedToolResult {
           discoveredPrTitle?: string
           branchName?: string
         }
+      | { case: "read"; message?: string }
     diagnosticsSuccess?: {
       path?: string
       diagnostics?: Array<Record<string, unknown>>
@@ -322,6 +327,7 @@ export interface McpToolDef {
   inputSchema?: Record<string, unknown>
   outputSchema?: Record<string, unknown>
   annotations?: Record<string, unknown>
+  meta?: Record<string, unknown>
   /**
    * IDE-side MCP server registry key — the value the Cursor IDE actually
    * uses to look up the server when bridge forwards `serverName` /
@@ -499,6 +505,20 @@ export interface ParsedCursorRequest {
   model: string
   thinkingLevel: CursorThinkingLevel
   thinkingDetailsRequested?: boolean
+  /**
+   * When true, emit InteractionUpdate.model_call_completed with per-call
+   * token usage after each provider model message finishes.
+   */
+  emitModelCallUsage?: boolean
+  /** Optional step / output-token limits from AgentRunRequest.run_limits. */
+  runLimits?: {
+    maxSteps?: number
+    maxOutputTokens?: number
+    usedSteps?: number
+    usedOutputTokens?: number
+  }
+  /** Optional JSON schema string from AgentRunRequest.output_schema_json. */
+  outputSchemaJson?: string
 
   /**
    * Per-subagent model selection captured from
@@ -654,6 +674,7 @@ export interface ParsedCursorRequest {
     | "backgroundSubagentAction"
     | "goalContinuationAction"
     | "injectContextAction"
+    | "llmGatewayCredentialRefreshResponse"
     | "other"
   agentControlExecId?: number
   agentControlError?: string
@@ -690,6 +711,7 @@ export interface ParsedCursorRequest {
     rejectedReason?: string
     errorMessage?: string
   }
+  agentControlSystemReminder?: string
   agentControlBackgroundTaskCompletions?: Array<{
     taskId: string
     kind?: number
@@ -1640,10 +1662,53 @@ export class CursorRequestParser {
     msg: AgentClientMessage,
     frame: CursorAgentClientFrame
   ): ParsedCursorRequest | null {
-    const parsed = this.parseAgentClientMessageBody(msg)
+    let parsed = this.parseAgentClientMessageBody(msg)
     if (!parsed) return null
 
     const cursorWire = createCursorRequestWireState(frame)
+    const controlAction =
+      cursorWire.agentRunRequest?.action?.action ??
+      (msg.message.case === "conversationAction"
+        ? msg.message.value.action
+        : undefined)
+    if (
+      parsed.isAgentControlMessage &&
+      (controlAction?.case === "asyncAskQuestionCompletionAction" ||
+        controlAction?.case === "backgroundTaskCompletionAction")
+    ) {
+      const context = controlAction.value.requestContext
+      if (context) {
+        const refresh = this.parseConversationResumeAction(
+          create(ResumeActionSchema, { requestContext: context })
+        )
+        parsed = {
+          ...parsed,
+          sessionUpdateScope: "partial",
+          ...this.parseWorkspaceContext(context),
+          supportedTools: refresh.supportedTools,
+          useWeb: refresh.useWeb,
+          mcpToolDefs: this.parseMcpToolDefinitions(context.tools),
+          requestContextEnv: refresh.requestContextEnv,
+          hookConfiguredSteps: refresh.hookConfiguredSteps,
+          hooksAdditionalContext: refresh.hooksAdditionalContext,
+          skillOptions: context.skillOptions,
+          cursorRules: [
+            buildBuiltInKarpathyRule(),
+            buildBuiltInDisciplineRule(),
+            ...context.rules.filter(
+              (rule) =>
+                !AUTO_LANG_RULE_PATTERN.test(rule.content?.trim() || "") &&
+                !isKarpathyRule(rule.content)
+            ),
+          ],
+        }
+      }
+      if (controlAction.case === "backgroundTaskCompletionAction")
+        parsed = {
+          ...parsed,
+          agentControlSystemReminder: controlAction.value.systemReminder,
+        }
+    }
     const exactExecResultBytes = cursorWire.execClientMessageBytes
     const interruptedPendingToolCallResolutions =
       extractCursorInterruptedPendingToolCallResolutions(frame)
@@ -1972,6 +2037,14 @@ export class CursorRequestParser {
         }
       }
 
+      case "llmGatewayCredentialRefreshResponse": {
+        const refreshResp = (msg.message.value || {}) as { id?: number }
+        this.logger.debug(
+          `收到 llmGatewayCredentialRefreshResponse id=${refreshResp.id ?? 0}（本地托管上游凭据，忽略）`
+        )
+        return makeControlMessage("llmGatewayCredentialRefreshResponse")
+      }
+
       case undefined:
         this.logger.debug("AgentClientMessage.message 未设置")
         return null
@@ -2246,6 +2319,7 @@ export class CursorRequestParser {
       inputSchemaJson?: string
       outputSchemaJson?: string
       annotationsJson?: string
+      metaJson?: string
     }) => {
       const name = tool.name || tool.toolName
       if (!name || mcpToolDefsByName.has(name)) return
@@ -2283,6 +2357,7 @@ export class CursorRequestParser {
       for (const [wireKey, key] of [
         ["outputSchemaJson", "outputSchema"],
         ["annotationsJson", "annotations"],
+        ["metaJson", "meta"],
       ] as const) {
         const json = tool[wireKey]
         if (!json?.trim()) continue
@@ -2510,7 +2585,6 @@ export class CursorRequestParser {
     // 这类 rule 由客户端在每次启动时写入 aicontext.personalContext，
     // 与用户自定义的 rule 叠加而非覆盖，导致删除后重启又出现。
     // 当用户已有自定义 rule 时，这条自动 rule 是多余的，直接过滤即可。
-    const AUTO_LANG_RULE_PATTERN = /^Always respond in [A-Za-z-]+$/i
 
     // 收集 requestContext.rules
     const contextRules = requestContext?.rules ? [...requestContext.rules] : []
@@ -2688,7 +2762,6 @@ export class CursorRequestParser {
     if (req.requestedModel) {
       this.logger.debug(
         `RequestedModel: modelId=${req.requestedModel.modelId || "(empty)"}, ` +
-          `isVariant=${req.requestedModel.isVariantStringRepresentation}, ` +
           `parameterCount=${req.requestedModel.parameters.length}, ` +
           `baseModel=${requestedVariantSelection?.baseModel || requestedBaseModel || "(none)"}, ` +
           `derivedParameters=${requestedModelParameters ? safeJsonStringify(requestedModelParameters) : "(none)"}, ` +
@@ -2872,6 +2945,24 @@ export class CursorRequestParser {
       modelDetailsVariantMaxMode ||
       (requestedThinkingLevel !== undefined && requestedThinkingLevel > 0) ||
       registryDeclaresThinking
+    const emitModelCallUsage = req.emitModelCallUsage === true
+    const runLimits = req.runLimits
+      ? {
+          ...(req.runLimits.maxSteps !== undefined
+            ? { maxSteps: req.runLimits.maxSteps }
+            : {}),
+          ...(req.runLimits.maxOutputTokens !== undefined
+            ? { maxOutputTokens: Number(req.runLimits.maxOutputTokens) }
+            : {}),
+          ...(req.runLimits.usedSteps !== undefined
+            ? { usedSteps: req.runLimits.usedSteps }
+            : {}),
+          ...(req.runLimits.usedOutputTokens !== undefined
+            ? { usedOutputTokens: Number(req.runLimits.usedOutputTokens) }
+            : {}),
+        }
+      : undefined
+    const outputSchemaJson = req.outputSchemaJson?.trim() || undefined
 
     if (thinkingLevel > 0) {
       this.logger.log(
@@ -2914,6 +3005,9 @@ export class CursorRequestParser {
           model,
           thinkingLevel,
           thinkingDetailsRequested,
+          emitModelCallUsage,
+          ...(runLimits ? { runLimits } : {}),
+          ...(outputSchemaJson ? { outputSchemaJson } : {}),
           unifiedMode: "AGENT",
           isAgentic: true,
           supportedTools,
@@ -3127,6 +3221,9 @@ export class CursorRequestParser {
           model: control.model || model,
           thinkingLevel,
           thinkingDetailsRequested,
+          emitModelCallUsage,
+          ...(runLimits ? { runLimits } : {}),
+          ...(outputSchemaJson ? { outputSchemaJson } : {}),
           supportedTools,
           useWeb,
           conversationId,
@@ -3179,6 +3276,9 @@ export class CursorRequestParser {
           model,
           thinkingLevel,
           thinkingDetailsRequested,
+          emitModelCallUsage,
+          ...(runLimits ? { runLimits } : {}),
+          ...(outputSchemaJson ? { outputSchemaJson } : {}),
           unifiedMode: "AGENT",
           isAgentic: true,
           supportedTools,
@@ -3229,6 +3329,9 @@ export class CursorRequestParser {
       model,
       thinkingLevel,
       thinkingDetailsRequested,
+      emitModelCallUsage,
+      ...(runLimits ? { runLimits } : {}),
+      ...(outputSchemaJson ? { outputSchemaJson } : {}),
       unifiedMode: "AGENT",
       isAgentic: true,
       supportedTools,

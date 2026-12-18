@@ -1,25 +1,18 @@
-/**
- * Lightweight wrappers around the Kiro REST API used at boot or refresh time.
- * Currently only `resolveProfileArn` is required by the streaming path.
- */
+/** Official CLI management-plane operations used for profiles, usage and models. */
 
 import { HttpProxyAgent } from "http-proxy-agent"
 import { HttpsProxyAgent } from "https-proxy-agent"
 import { SocksProxyAgent } from "socks-proxy-agent"
-import {
-  buildKiroBaseHeaders,
-  buildRuntimeHeaderValues,
-  type KiroClientConfig,
-} from "./headers"
-import { KIRO_REST_API_BASE } from "./protocol-types"
+import { buildKiroCliHeaders } from "./headers"
+import { getKiroProfileRegion } from "./protocol-types"
 
 export interface KiroRestRequestContext {
   accessToken: string
-  machineId?: string
   proxyUrl?: string
-  client?: Partial<KiroClientConfig>
   /** When set to "API_KEY", adds a `tokentype: API_KEY` header to requests. */
   tokenType?: "API_KEY"
+  region?: string
+  profileArn?: string
 }
 
 interface ListProfilesResponse {
@@ -51,42 +44,42 @@ function buildProxyDispatcher(proxyUrl?: string): unknown {
   return undefined
 }
 
-async function callKiroRest(
-  url: string,
-  init: RequestInit,
+async function callKiroManagement(
+  operation: string,
+  body: Record<string, unknown> & {
+    origin?: string
+    profileArn?: string
+    isEmailRequired?: boolean
+  },
   ctx: KiroRestRequestContext
 ): Promise<Response> {
-  const headerValues = buildRuntimeHeaderValues({
-    machineId: ctx.machineId,
-    host: new URL(url).host,
-    client: ctx.client,
-  })
+  const region = getKiroProfileRegion(ctx.profileArn, ctx.region)
+  const url = new URL(`https://management.${region}.kiro.dev/`)
+  for (const key of ["origin", "profileArn", "isEmailRequired"] as const) {
+    if (body[key] !== undefined) url.searchParams.set(key, String(body[key]))
+  }
   const headers: Record<string, string> = {
-    ...(init.headers as Record<string, string> | undefined),
+    ...buildKiroCliHeaders(),
+    "Content-Type": "application/x-amz-json-1.0",
+    "X-Amz-Target": operation,
     Accept: "application/json",
-    ...buildKiroBaseHeaders({
-      accessToken: ctx.accessToken,
-      values: headerValues,
-    }),
+    Authorization: `Bearer ${ctx.accessToken}`,
   }
-  if (ctx.tokenType) {
-    headers["tokentype"] = ctx.tokenType
-  }
-
+  if (ctx.tokenType) headers["tokentype"] = ctx.tokenType
   const fetchOptions: RequestInit & { dispatcher?: unknown } = {
-    ...init,
+    method: "POST",
+    body: JSON.stringify(body),
     headers,
-    signal: init.signal ?? AbortSignal.timeout(30_000),
+    signal: AbortSignal.timeout(30_000),
   }
   const dispatcher = buildProxyDispatcher(ctx.proxyUrl)
   if (dispatcher) fetchOptions.dispatcher = dispatcher
-
-  return fetch(url, fetchOptions)
+  return fetch(url.toString(), fetchOptions)
 }
 
 /**
  * Resolve the account profile ARN by calling
- * `POST /ListAvailableProfiles` and returning the first non-empty arn.
+ * `AmazonCodeWhispererService.ListAvailableProfiles` and returning the first ARN.
  *
  * Returns null when the upstream returns no profiles; the caller may then
  * fall back to refreshing the OIDC token (which also returns profileArn).
@@ -94,14 +87,9 @@ async function callKiroRest(
 export async function listAvailableProfileArn(
   ctx: KiroRestRequestContext
 ): Promise<string | null> {
-  const url = `${KIRO_REST_API_BASE}/ListAvailableProfiles`
-  const response = await callKiroRest(
-    url,
-    {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ maxResults: 10 }),
-    },
+  const response = await callKiroManagement(
+    "AmazonCodeWhispererService.ListAvailableProfiles",
+    { maxResults: 10 },
     ctx
   )
   if (!response.ok) {
@@ -145,7 +133,7 @@ export interface KiroUsageLimitsResponse {
   subscriptionInfo?: {
     subscriptionName?: string
     subscriptionTitle?: string
-    subscriptionType?: string
+    type?: string
     status?: string
   }
   userInfo?: {
@@ -156,16 +144,16 @@ export interface KiroUsageLimitsResponse {
 
 /**
  * Fetch the account's usage limits and subscription info from the Kiro API.
- * Equivalent to Kiro-Go's `GetUsageLimits`.
+ * Matches the captured official CLI `AmazonCodeWhispererService.GetUsageLimits`.
  */
 export async function getKiroUsageLimits(
-  ctx: KiroRestRequestContext & { profileArn?: string }
+  ctx: KiroRestRequestContext
 ): Promise<KiroUsageLimitsResponse> {
-  let url = `${KIRO_REST_API_BASE}/getUsageLimits?origin=AI_EDITOR&resourceType=AGENTIC_REQUEST&isEmailRequired=true`
-  if (ctx.profileArn) {
-    url += `&profileArn=${encodeURIComponent(ctx.profileArn)}`
-  }
-  const response = await callKiroRest(url, { method: "GET" }, ctx)
+  const response = await callKiroManagement(
+    "AmazonCodeWhispererService.GetUsageLimits",
+    { profileArn: ctx.profileArn, isEmailRequired: true },
+    ctx
+  )
   if (!response.ok) {
     const text = await response.text().catch(() => "")
     throw new Error(
@@ -184,6 +172,7 @@ export interface KiroModelInfo {
   rateMultiplier?: number
   rateUnit?: string
   supportedInputTypes?: string[]
+  additionalModelRequestFieldsSchema?: Record<string, unknown>
   tokenLimits?: {
     maxInputTokens?: number
     maxOutputTokens?: number
@@ -198,26 +187,30 @@ export interface KiroModelInfo {
 interface ListModelsResponse {
   models?: KiroModelInfo[]
   defaultModel?: KiroModelInfo
+  nextToken?: string
 }
 
 /**
  * Fetch the list of available models from the Kiro API.
- * Equivalent to Kiro-Go's `ListAvailableModels`.
+ * Matches the captured official CLI management-plane operation.
  */
 export async function listKiroAvailableModels(
-  ctx: KiroRestRequestContext & { profileArn?: string }
+  ctx: KiroRestRequestContext
 ): Promise<KiroModelInfo[]> {
-  let url = `${KIRO_REST_API_BASE}/ListAvailableModels?origin=AI_EDITOR&maxResults=50`
-  if (ctx.profileArn) {
-    url += `&profileArn=${encodeURIComponent(ctx.profileArn)}`
-  }
-  const response = await callKiroRest(url, { method: "GET" }, ctx)
-  if (!response.ok) {
-    const text = await response.text().catch(() => "")
-    throw new Error(
-      `ListAvailableModels failed: HTTP ${response.status} ${text.slice(0, 240)}`
+  const models: KiroModelInfo[] = []
+  let nextToken: string | undefined
+  do {
+    const response = await callKiroManagement(
+      "KiroControlPlaneBearerService.ListAvailableModels",
+      { origin: "KIRO_CLI", profileArn: ctx.profileArn, nextToken },
+      ctx
     )
-  }
-  const body = (await response.json()) as ListModelsResponse
-  return Array.isArray(body.models) ? body.models : []
+    if (!response.ok) {
+      throw new Error(`ListAvailableModels failed: HTTP ${response.status}`)
+    }
+    const body = (await response.json()) as ListModelsResponse
+    if (Array.isArray(body.models)) models.push(...body.models)
+    nextToken = body.nextToken
+  } while (nextToken)
+  return models
 }

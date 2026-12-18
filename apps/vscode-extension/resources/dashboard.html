@@ -440,24 +440,53 @@
         font-weight: 600;
         transition:
           opacity 120ms ease,
-          background 120ms ease;
-      }
-      .btn:hover:not(:disabled) {
-        opacity: 0.85;
+          background 120ms ease,
+          color 120ms ease,
+          border-color 120ms ease;
       }
       .btn:disabled {
         opacity: 0.4;
         cursor: default;
       }
       .btn-primary {
-        background: var(--focus);
-        color: #fff;
-        border-color: var(--focus);
+        background: var(--vscode-button-background, #007acc);
+        color: var(--vscode-button-foreground, #ffffff);
+        border-color: var(--vscode-button-background, #007acc);
+      }
+      .btn-primary:hover:not(:disabled) {
+        background: var(
+          --vscode-button-hoverBackground,
+          color-mix(
+            in srgb,
+            var(--vscode-button-background, #007acc) 88%,
+            #000
+          )
+        );
+        border-color: var(
+          --vscode-button-hoverBackground,
+          color-mix(
+            in srgb,
+            var(--vscode-button-background, #007acc) 88%,
+            #000
+          )
+        );
       }
       .btn-secondary {
-        background: var(--input-bg);
-        color: var(--fg);
-        border-color: var(--border);
+        background: var(
+          --vscode-button-secondaryBackground,
+          var(--input-bg)
+        );
+        color: var(--vscode-button-secondaryForeground, var(--fg));
+        border-color: var(
+          --vscode-button-secondaryBackground,
+          var(--border)
+        );
+      }
+      .btn-secondary:hover:not(:disabled) {
+        background: var(
+          --vscode-button-secondaryHoverBackground,
+          color-mix(in srgb, var(--fg) 8%, var(--input-bg))
+        );
       }
       .btn-ghost {
         background: transparent;
@@ -1833,6 +1862,8 @@
         CH["openai-compat"].label = L("ch.openaiCompat")
         CH["claude-api"].label = L("ch.claudeApi")
         CH.kiro.label = L("ch.kiro")
+        CH.kiro.sync[0].label = L("ch.sync.kiroIde")
+        CH.kiro.sync[1].label = L("ch.sync.kiroCli")
         CH["claude-api"].sync[0].label = L("ch.sync.claude")
         var oif = CH["openai-compat"].fields
         oif[0].label = L("field.label")
@@ -1988,6 +2019,10 @@
             {
               label: "Sync Kiro IDE",
               cmd: "agentVibes.syncKiroIDE",
+            },
+            {
+              label: "Sync Kiro CLI",
+              cmd: "agentVibes.syncKiroCLI",
             },
           ],
           fields: [],
@@ -2254,6 +2289,7 @@
         if (m.type === "oauthStatus") handleOAuthStatus(m.data)
         if (m.type === "codexOAuthStatus") handleCodexOAuthStatus(m.data)
         if (m.type === "kiroOAuthStatus") handleKiroOAuthStatus(m.data)
+        if (m.type === "kiroImportStatus") handleKiroImportStatus(m.data)
         if (m.type === "claudeOAuthStatus") handleClaudeOAuthStatus(m.data)
         if (m.type === "claudeIntegrationUpdate")
           handleClaudeIntegrationUpdate(m.data)
@@ -4306,6 +4342,7 @@
 
       // ── Kiro OAuth Dialog ──
       // Tab values: "oauth" = AWS Builder ID device flow,
+      //             "json" = paste account credentials,
       //             "apikey" = paste a personal Kiro API key
       //             (saved as authMethod=api_key in kiro-accounts.json).
       var kiroOAuthTab = "oauth"
@@ -4326,9 +4363,15 @@
           "</button>"
         h +=
           '<button type="button" class="oauth-tab' +
-          (!isOAuth ? " active" : "") +
+          (kiroOAuthTab === "apikey" ? " active" : "") +
           '" onclick="switchKiroOAuthTab(\'apikey\')">' +
           esc(L("oauth.kiroApiKeyTab")) +
+          "</button>"
+        h +=
+          '<button type="button" class="oauth-tab' +
+          (kiroOAuthTab === "json" ? " active" : "") +
+          '" onclick="switchKiroOAuthTab(\'json\')">' +
+          esc(L("oauth.kiroJsonTab")) +
           "</button>"
         h += "</div>"
 
@@ -4348,6 +4391,24 @@
           okBtn.textContent = L("oauth.startAuth")
           okBtn.disabled = false
           okBtn.onclick = startKiroOAuth
+        } else if (kiroOAuthTab === "json") {
+          h +=
+            '<div class="field"><label for="f-kiro-json">' +
+            esc(L("field.kiroJson")) +
+            '</label><textarea id="f-kiro-json" rows="8" autocomplete="off" spellcheck="false" placeholder="' +
+            esc(
+              JSON.stringify(
+                { email: "EMAIL", refreshToken: "TOKEN", provider: "Google" },
+                null,
+                2
+              )
+            ) +
+            '"></textarea><div class="field-hint">' +
+            esc(L("oauth.kiroJsonHelp")) +
+            '</div></div><div id="kiro-import-status" role="status"></div>'
+          okBtn.textContent = L("oauth.kiroJsonImport")
+          okBtn.disabled = false
+          okBtn.onclick = submitKiroJson
         } else {
           // API Key paste tab
           h += '<div style="padding:var(--sp-2) 0 var(--sp-3) 0">'
@@ -4385,9 +4446,11 @@
       function switchKiroOAuthTab(tab) {
         kiroOAuthTab = tab
         renderKiroDlg()
-        if (tab === "apikey") {
+        if (tab === "apikey" || tab === "json") {
           setTimeout(function () {
-            var el = document.getElementById("f-kiro-apikey")
+            var el = document.getElementById(
+              tab === "json" ? "f-kiro-json" : "f-kiro-apikey"
+            )
             if (el) el.focus()
           }, 80)
         }
@@ -4416,7 +4479,36 @@
         closeDlg()
       }
 
+      function submitKiroJson() {
+        var input = document.getElementById("f-kiro-json")
+        var raw = (input ? input.value : "").trim()
+        if (!raw) return
+        var btn = document.getElementById("dlg-ok")
+        btn.disabled = true
+        btn.textContent = L("oauth.waiting")
+        document.getElementById("kiro-import-status").textContent = ""
+        vscode.postMessage({ type: "importKiroToken", raw: raw })
+      }
+
+      function handleKiroImportStatus(data) {
+        if (curCh !== "kiro" || kiroOAuthTab !== "json") return
+        var status = document.getElementById("kiro-import-status")
+        if (!status) return
+        if (data.status === "success") {
+          document.getElementById("f-kiro-json").value = ""
+          closeDlg()
+          return
+        }
+        status.textContent = data.message
+        status.style.color = "var(--bad)"
+        var btn = document.getElementById("dlg-ok")
+        btn.disabled = false
+        btn.textContent = L("oauth.kiroJsonImport")
+        btn.onclick = submitKiroJson
+      }
+
       function handleKiroOAuthStatus(data) {
+        if (curCh !== "kiro" || kiroOAuthTab !== "oauth") return
         var el = document.getElementById("kiro-oauth-status")
         if (!el) return
         var btn = document.getElementById("dlg-ok")
@@ -4895,8 +4987,9 @@
             on: true,
             kind: "good",
             label: L("clients.status.patched", "Patched"),
-            onClick: "",
-            state: { disabled: true },
+            onClick:
+              "vscode.postMessage({type:'runCommand'," +
+              "command:'agentVibes.disableCursorBridgeEndpointPatch'})",
           })
         } else if (cursorPatchNeedsUpdate) {
           cursorActions += endpointActionBtn(
@@ -4907,13 +5000,14 @@
             { disabled: !cursorPatchCanApply }
           )
         } else {
-          cursorActions += endpointActionBtn(
-            L("clients.status.patch", "Patch Cursor"),
-            "vscode.postMessage({type:'runCommand'," +
+          cursorActions += endpointToggle({
+            on: false,
+            label: L("clients.status.notWired", "Not wired"),
+            onClick:
+              "vscode.postMessage({type:'runCommand'," +
               "command:'agentVibes.applyCursorBridgeEndpointPatch'})",
-            "primary",
-            { disabled: !cursorPatchCanApply }
-          )
+            state: { disabled: !cursorPatchCanApply },
+          })
         }
         if (fwd) {
           cursorActions += endpointToggle({
@@ -4923,14 +5017,6 @@
             onClick:
               "vscode.postMessage({type:'runCommand'," +
               "command:'agentVibes.disableForwarding'})",
-          })
-        }
-        if (!bridgeRunning && !cursorPatched) {
-          cursorActions += endpointToggle({
-            on: false,
-            label: L("clients.status.offline", "Offline"),
-            onClick: "",
-            state: { disabled: true },
           })
         }
         cursorActions += copyBtn(bridgeUrl) + testBtn(bridgeUrl + "/health")

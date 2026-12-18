@@ -10,12 +10,10 @@ import type { McpTool, McpToolProvider, McpToolResult } from "./mcp-types"
 /**
  * Offers Cursor's own tool set over MCP.
  *
- * This is the piece that lets a Cursor turn run on ChatGPT Web. The web model
- * ignores the `tools` field entirely, so the only channel it will call through
- * is a connector — and a connector is MCP. Advertising Cursor's tools here
- * means the model asks for `read_file` or `edit_file` by the same name and
- * schema the IDE already implements, and the call can be handed straight to
- * the editor rather than reimplemented.
+ * Advertising Cursor's tools here allows an attached MCP client to invoke
+ * `read_file` or `edit_file` by the same name and schema the IDE already
+ * implements, forwarding execution directly to the editor rather than
+ * reimplementing it on the bridge.
  *
  * Cursor's definitions already carry a name, a description and a JSON schema,
  * which is exactly an MCP tool, so nothing is translated — they are passed
@@ -23,9 +21,7 @@ import type { McpTool, McpToolProvider, McpToolResult } from "./mcp-types"
  *
  * Two things read this provider, and they ask different questions:
  *
- *   - `listTools` is the manifest, and it does not depend on a sink. The relay
- *     agent sends it once per connection because a ChatGPT connector discovers
- *     tools when it is registered and can never refresh them.
+ *   - `listTools` is the manifest, and it does not depend on a sink.
  *   - Registration with McpService is scoped to an attached sink, so the local
  *     endpoint advertises a tool only while something can actually run it.
  *     A deployment with no editor — the public relay host runs this same

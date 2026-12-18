@@ -1,12 +1,6 @@
 /**
- * Kiro / AWS CodeWhisperer protocol types.
- *
- * Mirrors the request/response shapes accepted by the Kiro IDE backend
- * (`q.us-east-1.amazonaws.com/generateAssistantResponse` and the
- * `codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse` mirror).
- *
- * The Go reference implementation is at
- * https://github.com/Quorinex/Kiro-Go (proxy/kiro.go).
+ * Official Kiro CLI V2/V3 transport contracts.
+ * Evidence: fixtures/kiro-cli-2.32.0.json, captured locally on 2026-10-18.
  */
 
 export interface KiroImageSource {
@@ -48,7 +42,7 @@ export interface KiroUserInputMessageContext {
 /**
  * Per-model request overrides surfaced by `ListAvailableModels`'s
  * `additionalModelRequestFieldsSchema`. Empirically the Kiro backend accepts
- * this object on `userInputMessage`, and uses it to gate extended thinking
+ * this object at the V2 payload root, and uses it to gate extended thinking
  * and effort on Claude 4.5+ models.
  *
  * Schema (from ListAvailableModels, claude-opus-4.7 entry):
@@ -69,7 +63,7 @@ export interface KiroAdditionalModelRequestFields {
     display?: "summarized" | "omitted"
   }
   output_config?: {
-    effort?: "low" | "medium" | "high" | "xhigh" | "max"
+    effort?: "none" | "low" | "medium" | "high" | "xhigh" | "max"
   }
   max_tokens?: number
 }
@@ -80,12 +74,6 @@ export interface KiroUserInputMessage {
   origin?: string
   images?: KiroImage[]
   userInputMessageContext?: KiroUserInputMessageContext
-  /**
-   * Per-request model behavior overrides. See
-   * `KiroAdditionalModelRequestFields` for accepted keys; placement on
-   * `userInputMessage` matches the schema exposed by `ListAvailableModels`.
-   */
-  additionalModelRequestFields?: KiroAdditionalModelRequestFields
 }
 
 export interface KiroToolUse {
@@ -114,11 +102,11 @@ export interface KiroConversationState {
   agentContinuationId?: string
   agentTaskType?: string
   /**
-   * 抓包验证（KiroIDE 0.12.200）：必填，固定 "MANUAL"。
+   * 抓包验证（Kiro CLI 2.32.0 V2）：必填，固定 "MANUAL"。
    */
   chatTriggerType: string
   /**
-   * 抓包验证（KiroIDE 0.12.200）：必填，UUID。同一会话连续请求复用同一个 ID。
+   * 抓包验证（Kiro CLI 2.32.0 V2）：必填，UUID。同一会话连续请求复用同一个 ID。
    */
   conversationId: string
   currentMessage: {
@@ -131,6 +119,7 @@ export interface KiroPayload {
   conversationState: KiroConversationState
   profileArn?: string
   inferenceConfig?: KiroInferenceConfig
+  additionalModelRequestFields?: KiroAdditionalModelRequestFields
 }
 
 /**
@@ -158,6 +147,7 @@ export interface KiroStreamCallback {
   onText?: (text: string, isThinking: boolean) => void
   onToolUse?: (toolUse: KiroToolUse) => void
   onComplete?: (inputTokens: number, outputTokens: number) => void
+  onStopReason?: (reason: string) => void
   /**
    * Called when the AWS event stream surfaces an in-band error
    * (`error`, `invalidStateEvent`). Without this hook those frames are
@@ -176,46 +166,40 @@ export interface KiroStreamCallback {
   onCodeReferences?: (references: KiroCodeReference[]) => void
 }
 
-/** Endpoint descriptor used for sequential fallback. */
+/** Official CLI runtime transport descriptor. */
 export interface KiroEndpoint {
   url: string
   origin: string
   amzTarget: string
   name: string
+  protocol: "responses" | "eventstream"
 }
 
-/**
- * Kiro IDE / AWS CodeWhisperer streaming endpoints.
- *
- * Verified against the official Kiro client (`Kiro.app/.../extension.js`):
- *   - The client always uses `https://q.us-east-1.amazonaws.com` as the
- *     primary streaming endpoint and never falls back to a `codewhisperer`
- *     hostname (see `awsCommercialConfigs` and `endpoint:` constants).
- *   - The X-Amz-Target header is set by the AWS SDK only when calling
- *     `codewhisperer.us-east-1.amazonaws.com`; against the `q.` host the SDK
- *     omits it (also confirmed by `kiro_traffic.log` capture).
- *   - The valid amzTarget for the streaming `GenerateAssistantResponse`
- *     command is `AmazonCodeWhispererStreamingService.GenerateAssistantResponse`.
- *     The previous third entry (`AmazonQDeveloperStreamingService.SendMessage`)
- *     was wrong on two counts: the namespace is `AmazonCodeWhispererStreamingService`
- *     (not `AmazonQDeveloperStreamingService`), and `SendMessage` accepts a
- *     different request schema than `generateAssistantResponse` so reusing
- *     the same payload would 400. That entry has been removed.
- */
+/** V3 Responses and V2 Event Stream endpoints observed in the local CLI. */
 export const KIRO_ENDPOINTS: readonly KiroEndpoint[] = [
   {
-    url: "https://q.us-east-1.amazonaws.com/generateAssistantResponse",
+    url: "https://runtime.us-east-1.kiro.dev/v1/responses",
     origin: "AI_EDITOR",
     amzTarget: "",
-    name: "Kiro IDE",
+    name: "Kiro CLI V3",
+    protocol: "responses",
   },
   {
-    url: "https://codewhisperer.us-east-1.amazonaws.com/generateAssistantResponse",
-    origin: "AI_EDITOR",
+    url: "https://runtime.us-east-1.kiro.dev/",
+    origin: "KIRO_CLI",
     amzTarget: "AmazonCodeWhispererStreamingService.GenerateAssistantResponse",
-    name: "CodeWhisperer",
+    name: "Kiro CLI V2",
+    protocol: "eventstream",
   },
 ]
 
-export const KIRO_REST_API_BASE =
-  "https://codewhisperer.us-east-1.amazonaws.com"
+/** Profile region is independent of the OIDC registration's auth region. */
+export function getKiroProfileRegion(
+  profileArn?: string,
+  region?: string
+): string {
+  const profileRegion = profileArn?.match(
+    /^arn:[^:]+:codewhisperer:([a-z0-9-]+):/
+  )?.[1]
+  return profileRegion || region || "us-east-1"
+}

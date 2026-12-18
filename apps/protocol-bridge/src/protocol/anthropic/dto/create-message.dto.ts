@@ -58,7 +58,7 @@ class MessageContentDto {
 }
 
 class MessageDto {
-  @ApiProperty({ enum: ["user", "assistant"] })
+  @ApiProperty({ enum: ["user", "assistant", "system"] })
   @IsString()
   role: string
 
@@ -66,6 +66,12 @@ class MessageDto {
   @ApiProperty({ oneOf: [{ type: "string" }, { type: "array" }] })
   @IsOptional()
   content: LooseMessageContent
+
+  @ApiPropertyOptional({
+    description: "Per-turn output config on native Claude system messages.",
+  })
+  @IsOptional()
+  output_config?: Record<string, unknown>
 
   @IsOptional()
   @IsBoolean()
@@ -119,9 +125,18 @@ class ThinkingDto {
   @IsNumber()
   @IsOptional()
   budget_tokens?: number
+
+  @ApiPropertyOptional({ enum: ["summarized", "omitted"] })
+  @IsString()
+  @IsOptional()
+  display?: string
 }
 
 class OutputConfigDto {
+  @ApiPropertyOptional({ type: Object })
+  @IsOptional()
+  format?: Record<string, unknown>
+
   @ApiPropertyOptional({ example: "medium" })
   @IsString()
   @IsOptional()

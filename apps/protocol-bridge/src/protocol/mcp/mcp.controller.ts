@@ -34,7 +34,7 @@ const MAX_BATCH = 20
 @ApiTags("MCP")
 @Controller("mcp")
 @UseGuards(McpAuthGuard)
-@ApiSecurity("api-key")
+@ApiSecurity("mcp-key")
 export class McpController {
   constructor(private readonly mcp: McpService) {}
 

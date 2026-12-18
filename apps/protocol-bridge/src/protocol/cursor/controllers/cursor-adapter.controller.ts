@@ -5,10 +5,13 @@ import {
   GetAllowedModelIntentsResponseSchema,
   GetUsableModelsRequestSchema,
   GetUsableModelsResponseSchema,
+  NameAgentKind,
+  NameAgentRequestSchema,
   NameAgentResponseSchema,
   UpdateConversationMetadataResponseSchema,
   UploadConversationBlobsRequestSchema,
   UploadConversationBlobsResponseSchema,
+  WarmUpResponseSchema,
 } from "../../../gen/agent/v1_pb"
 import {
   BugBotStatusSchema,
@@ -39,7 +42,6 @@ import { ConversationId } from "../turn/turn.types"
 import {
   canPublicClaudeModelUseGoogle,
   getCursorDisplayModels,
-  isWebGptModel,
   resolveCloudCodeModel,
 } from "../../../llm/shared/model-registry"
 import { ModelRouterService } from "../../../llm/shared/model-router.service"
@@ -96,13 +98,6 @@ export class CursorAdapterController {
   }
 
   private isCursorModelCurrentlyRoutable(modelId: string): boolean {
-    // `web-gpt/` is routed by prefix alone: the slug behind it is chatgpt.com's,
-    // so the registry lookup below resolves nothing and would drop the model
-    // from the picker entirely. What it needs is a ChatGPT login to spend.
-    if (isWebGptModel(modelId)) {
-      return this.codexService.getChatGptWebRealtimeAccountCount() > 0
-    }
-
     // Kiro dynamically discovered models are always routable when Kiro is available.
     if (this.kiroService.supportsModel(modelId)) {
       return true
@@ -313,11 +308,26 @@ export class CursorAdapterController {
    * agent.v1.AgentService/NameAgent - Get agent name suggestion
    */
   @Post("agent.v1.AgentService/NameAgent")
-  handleAgentName(@Res() res: FastifyReply): void {
+  handleAgentName(@Req() req: FastifyRequest, @Res() res: FastifyReply): void {
     this.logger.log(">>> AgentService/NameAgent request received")
+    let suggestedName = "New Agent"
+    const body = req.body
+    if (body instanceof Uint8Array || Buffer.isBuffer(body)) {
+      try {
+        const parsed = fromBinary(
+          NameAgentRequestSchema,
+          connectRPCHandler.stripEnvelope(Buffer.from(body))
+        )
+        if (parsed.kind === NameAgentKind.PROJECT) {
+          suggestedName = "New Project"
+        }
+      } catch {
+        // Fall back to default agent name on partial/empty payloads.
+      }
+    }
     res.header("Content-Type", "application/proto")
     res.header("Connect-Protocol-Version", "1")
-    const response = create(NameAgentResponseSchema, { name: "New Agent" })
+    const response = create(NameAgentResponseSchema, { name: suggestedName })
     res
       .status(200)
       .send(Buffer.from(toBinary(NameAgentResponseSchema, response)))
@@ -380,6 +390,18 @@ export class CursorAdapterController {
       .send(
         Buffer.from(toBinary(GetAllowedModelIntentsResponseSchema, response))
       )
+  }
+
+  /**
+   * agent.v1.AgentService/WarmUp — empty ack so Composer can prewarm locally.
+   */
+  @Post("agent.v1.AgentService/WarmUp")
+  handleAgentWarmUp(@Res() res: FastifyReply): void {
+    this.logger.log(">>> AgentService/WarmUp request received")
+    res.header("Content-Type", "application/proto")
+    res.header("Connect-Protocol-Version", "1")
+    const response = create(WarmUpResponseSchema, {})
+    res.status(200).send(Buffer.from(toBinary(WarmUpResponseSchema, response)))
   }
 
   /**

@@ -12,7 +12,7 @@ import { ApiKeyGuard } from "./api-key.guard"
  * PROXY_API_KEY is absent. General bridge routes keep their existing local
  * development behavior through ApiKeyGuard.
  *
- * Guards several route families (Realtime voice, ChatGPT Web), so the refusal
+ * Guards several route families (Realtime voice, Images, Audio), so the refusal
  * names the endpoint the caller actually asked for rather than any one of
  * them.
  */

@@ -7,8 +7,8 @@
  *   - JSON payload
  *   - trailing 4-byte CRC
  *
- * This parser intentionally skips CRC validation (matches the reference
- * Go implementation) and dispatches recognized event types via callbacks.
+ * Checksums, terminal metadata, and complete tool arguments are required
+ * before a stream can be reported as successful.
  */
 
 import type {
@@ -17,6 +17,7 @@ import type {
   KiroToolUse,
 } from "./protocol-types"
 import { AntmlToolCallParser } from "./antml-tool-call-parser"
+import { crc32 } from "node:zlib"
 
 export interface KiroEventStreamOptions {
   /**
@@ -55,6 +56,7 @@ export async function parseKiroEventStream(
   let totalCredits = 0
   let currentToolUse: ToolUseState | null = null
   let producedContent = false
+  let stopReason: string | undefined
 
   // Per-stream recovery for tool calls the model emits as antml text instead
   // of native `toolUseEvent` frames. Constructed only when the request
@@ -100,50 +102,71 @@ export async function parseKiroEventStream(
       append(value)
 
       while (pending.length >= 12) {
-        const totalLength =
-          (pending[0]! << 24) |
-          (pending[1]! << 16) |
-          (pending[2]! << 8) |
-          pending[3]!
+        const prelude = new DataView(
+          pending.buffer,
+          pending.byteOffset,
+          pending.byteLength
+        )
+        const totalLength = prelude.getUint32(0)
         if (!Number.isFinite(totalLength) || totalLength < 16) {
-          // Malformed frame — drop the prelude and continue.
-          pending = pending.slice(12)
-          continue
+          throw new Error("Kiro event stream contains an invalid frame length")
         }
         if (pending.length < totalLength) {
           // Wait for more bytes.
           break
         }
 
-        const headersLength =
-          (pending[4]! << 24) |
-          (pending[5]! << 16) |
-          (pending[6]! << 8) |
-          pending[7]!
+        const headersLength = prelude.getUint32(4)
+        if (crc32(pending.subarray(0, 8)) !== prelude.getUint32(8)) {
+          throw new Error("Kiro event stream prelude checksum mismatch")
+        }
 
         const frame = pending.slice(0, totalLength)
         pending = pending.slice(totalLength)
+        const frameView = new DataView(
+          frame.buffer,
+          frame.byteOffset,
+          frame.byteLength
+        )
+        if (
+          crc32(frame.subarray(0, totalLength - 4)) !==
+          frameView.getUint32(totalLength - 4)
+        ) {
+          throw new Error("Kiro event stream message checksum mismatch")
+        }
 
         const remaining = totalLength - 12
         const msgBuf = frame.subarray(12, 12 + remaining)
         if (headersLength > msgBuf.length - 4) {
-          continue
+          throw new Error("Kiro event stream contains invalid headers length")
         }
 
-        const eventType = extractEventType(msgBuf.subarray(0, headersLength))
+        const headers = msgBuf.subarray(0, headersLength)
+        const eventType = extractStringHeader(headers, ":event-type")
         const payloadBytes = msgBuf.subarray(headersLength, msgBuf.length - 4)
-        if (payloadBytes.length === 0) {
-          continue
+        let event: Record<string, unknown> = {}
+        if (payloadBytes.length > 0) {
+          try {
+            event = JSON.parse(TEXT_DECODER.decode(payloadBytes)) as Record<
+              string,
+              unknown
+            >
+          } catch {
+            throw new Error("Kiro event stream contains invalid JSON")
+          }
         }
 
-        let event: Record<string, unknown>
-        try {
-          event = JSON.parse(TEXT_DECODER.decode(payloadBytes)) as Record<
-            string,
-            unknown
-          >
-        } catch {
-          continue
+        const messageType = extractStringHeader(headers, ":message-type")
+        if (messageType === "exception" || messageType === "error") {
+          const kind =
+            extractStringHeader(headers, ":exception-type") ||
+            extractStringHeader(headers, ":error-code") ||
+            messageType
+          const error = new Error(
+            `Kiro event stream ${kind}: ${readString(event, "message") || "upstream error"}`
+          )
+          callback.onError?.(error)
+          throw error
         }
 
         ;[inputTokens, outputTokens] = updateTokensFromEvent(
@@ -207,6 +230,11 @@ export async function parseKiroEventStream(
             }
             break
           }
+          case "metadataEvent": {
+            stopReason = readString(event, "stopReason")?.toLowerCase()
+            if (stopReason) callback.onStopReason?.(stopReason)
+            break
+          }
           case "codeReferenceEvent": {
             // License attribution metadata. Amazon Q Developer / Kiro must
             // display these to comply with the commercial reference-tracker
@@ -243,17 +271,20 @@ export async function parseKiroEventStream(
       }
     }
 
+    if (pending.length > 0)
+      throw new Error("Kiro event stream closed inside a frame")
+    if (!stopReason)
+      throw new Error("Kiro event stream closed without a stop reason")
+
     // Flush any inline antml tool call / trailing text still held by the
     // recovery parser before deciding whether the stream produced content.
     if (inlineToolParser) {
       inlineToolParser.flush()
     }
 
-    // Flush any tool_use that the upstream finished without a final
-    // `stop: true` marker (rare, but happens on abrupt stream close).
+    // A missing tool stop marker is truncation, not an empty-argument call.
     if (currentToolUse) {
-      finishToolUse(currentToolUse, callback)
-      currentToolUse = null
+      throw new Error("Kiro event stream closed before the tool stop marker")
     }
 
     // Detect "stream ended but produced nothing useful". AWS Event
@@ -509,8 +540,9 @@ function handleToolUseEvent(
     if (current === null) {
       current = { toolUseId, name: name ?? "", inputBuffer: "" }
     } else if (current.toolUseId !== toolUseId) {
-      finishToolUse(current, callback)
-      current = { toolUseId, name: name ?? "", inputBuffer: "" }
+      throw new Error(
+        "Kiro event stream started a new tool before finishing the previous tool"
+      )
     } else if (name && !current.name) {
       // Edge case: id arrived first, name landed in a later frame.
       current.name = name
@@ -558,11 +590,12 @@ function finishToolUse(
       parsed = null
     }
   }
-  if (!parsed) parsed = {}
+  if (!parsed && state.inputBuffer.length === 0) parsed = {}
+  if (!parsed)
+    throw new Error("Kiro event stream contains invalid tool arguments")
 
   if (!state.toolUseId || !state.name) {
-    // Drop malformed tool calls instead of emitting a half-baked block.
-    return
+    throw new Error("Kiro event stream contains an incomplete tool call")
   }
 
   const tu: KiroToolUse = {
@@ -613,7 +646,7 @@ function extractCodeReferences(
  * (u16 length + bytes); 0/1 = bool; 2 = u8; 3 = u16; 4 = u32; 5 = u64;
  * 8 = timestamp (u64); 9 = uuid (16 bytes).
  */
-function extractEventType(headers: Uint8Array): string {
+function extractStringHeader(headers: Uint8Array, wanted: string): string {
   let offset = 0
   while (offset < headers.length) {
     if (offset >= headers.length) break
@@ -635,7 +668,7 @@ function extractEventType(headers: Uint8Array): string {
         headers.subarray(offset, offset + valueLen)
       )
       offset += valueLen
-      if (name === ":event-type") {
+      if (name === wanted) {
         return value
       }
       continue

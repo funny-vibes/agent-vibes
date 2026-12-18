@@ -150,8 +150,8 @@ export function isAccountAvailableForModel(
  *
  * Status code handling (aligned with CLIProxyAPI conductor.go):
  *  - 429: Per-model cooldown with exponential backoff (or Retry-After)
- *  - 401: Global cooldown 1 min (unauthorized)
- *  - 402/403: Global cooldown 1 min (payment required)
+ *  - 401: Global cooldown 5s (unauthorized; retry loop handles refresh/switch)
+ *  - 402/403: Global cooldown 5s (payment/forbidden; retry loop handles switch)
  *  - 404: Per-model cooldown 12 hours (model not supported)
  *  - 5xx: Global cooldown 1 min (transient)
  */
@@ -205,13 +205,17 @@ export function markAccountCooldown(
 
     case 401:
       account.cooldownUntil = now + AUTH_COOLDOWN_MS
-      logger.warn(`[${label}] 401 unauthorized, cooldown 1min`)
+      logger.warn(
+        `[${label}] 401 unauthorized, cooldown ${formatDuration(AUTH_COOLDOWN_MS)}`
+      )
       break
 
     case 402:
     case 403:
       account.cooldownUntil = now + AUTH_COOLDOWN_MS
-      logger.warn(`[${label}] ${statusCode} payment/forbidden, cooldown 1min`)
+      logger.warn(
+        `[${label}] ${statusCode} payment/forbidden, cooldown ${formatDuration(AUTH_COOLDOWN_MS)}`
+      )
       break
 
     case 404:

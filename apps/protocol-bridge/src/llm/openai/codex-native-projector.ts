@@ -522,6 +522,23 @@ export function projectCodexTools(
   return sortCodexToolsForStableRequests(codexTools)
 }
 
+/** A named tool choice uses the same shortened name as its projected tool. */
+export function projectCodexToolChoice(
+  toolChoice: string | Record<string, unknown> | undefined,
+  tools: CodexConversationTool[] | undefined
+): string | Record<string, unknown> | undefined {
+  if (
+    typeof toolChoice === "object" &&
+    toolChoice.type === "function" &&
+    typeof toolChoice.name === "string"
+  )
+    return {
+      ...toolChoice,
+      name: buildToolNameShortener(tools)(toolChoice.name),
+    }
+  return toolChoice
+}
+
 export function normalizeCodexServiceTier(
   serviceTier?: string
 ): string | undefined {

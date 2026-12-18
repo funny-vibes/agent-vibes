@@ -2,9 +2,8 @@
  * Translates Claude/Anthropic API requests into Kiro's
  * `generateAssistantResponse` payload shape.
  *
- * Reference: https://github.com/Quorinex/Kiro-Go (proxy/translator.go)
- * Verified against captured Kiro IDE 0.12.200 traffic
- * (scripts/capture/kiro_traffic.log) — see the wire-shape comments below.
+ * Verified against the local official Kiro CLI 2.32.0 V2 capture
+ * (fixtures/kiro-cli-2.32.0.json, 2026-10-18).
  *
  * The translator is intentionally pure (no I/O, no network) so it can be
  * unit-tested cheaply.
@@ -14,7 +13,7 @@ import { randomUUID } from "crypto"
 import { requireOptionalExactDurableIdentifier } from "../../context/durable-identifier"
 import type { CreateMessageDto } from "../../protocol/anthropic/dto/create-message.dto"
 import { appendLanguageDirectiveToText } from "../shared/language-directive"
-import { resolveCloudCodeModel } from "../shared/model-registry"
+import { parseModelRequest } from "../shared/model-request"
 import type {
   KiroAdditionalModelRequestFields,
   KiroHistoryMessage,
@@ -26,31 +25,6 @@ import type {
   KiroUserInputMessage,
   KiroUserInputMessageContext,
 } from "./protocol-types"
-
-// ── Model name mapping (long key first to avoid prefix collisions) ──
-type ModelMappingPair = readonly [pattern: string, target: string]
-const MODEL_MAP_ORDERED: readonly ModelMappingPair[] = [
-  ["claude-sonnet-4-20250514", "claude-sonnet-4"],
-  ["claude-sonnet-4-5", "claude-sonnet-4.5"],
-  ["claude-sonnet-4.5", "claude-sonnet-4.5"],
-  ["claude-sonnet-4-6", "claude-sonnet-4.6"],
-  ["claude-sonnet-4.6", "claude-sonnet-4.6"],
-  ["claude-opus-4-8", "claude-opus-4.8"],
-  ["claude-opus-4.8", "claude-opus-4.8"],
-  ["claude-opus-4-7", "claude-opus-4.7"],
-  ["claude-opus-4.7", "claude-opus-4.7"],
-  ["claude-haiku-4-5", "claude-haiku-4.5"],
-  ["claude-haiku-4.5", "claude-haiku-4.5"],
-  ["claude-opus-4-5", "claude-opus-4.5"],
-  ["claude-opus-4.5", "claude-opus-4.5"],
-  ["claude-opus-4-6", "claude-opus-4.6"],
-  ["claude-opus-4.6", "claude-opus-4.6"],
-  ["claude-sonnet-4", "claude-sonnet-4"],
-  ["claude-3-5-sonnet", "claude-sonnet-4.5"],
-  ["claude-3-opus", "claude-sonnet-4.5"],
-  ["claude-3-sonnet", "claude-sonnet-4"],
-  ["claude-3-haiku", "claude-haiku-4.5"],
-] as const
 
 const MAX_TOOL_DESCRIPTION_LENGTH = 10_237
 const MAX_TOOL_NAME_LENGTH = 64
@@ -65,7 +39,7 @@ const MINIMAL_FALLBACK_USER_CONTENT = "Please continue."
 export interface ClaudeToKiroOptions {
   /**
    * Per-request thinking behavior to surface as
-   * `userInputMessage.additionalModelRequestFields.thinking`.
+   * `additionalModelRequestFields.thinking` at the V2 payload root.
    *
    * When omitted, the translator does not write the field at all and the
    * Kiro backend uses its model default (Opus 4.7 default ≈ `adaptive` +
@@ -82,7 +56,7 @@ export interface ClaudeToKiroOptions {
       ? E
       : never
     : never
-  /** Override the agent continuation id (otherwise random UUID v4). */
+  /** Optional explicit continuation identity; native V2 captures omit it. */
   agentContinuationId?: string
   /** Override the conversation id (otherwise random UUID v4). */
   conversationId?: string
@@ -91,11 +65,7 @@ export interface ClaudeToKiroOptions {
   /**
    * Whether this request is an agent-mode (tool-using) call.
    *
-   * The official Kiro client only adds `agentTaskType` and
-   * `agentContinuationId` in agent-mode payloads; its plain `_streamChat`
-   * path omits them entirely. Mirroring that behavior keeps prompt-cache
-   * keys aligned with the upstream and avoids drift between simple chat
-   * and agent payloads.
+   * The captured official Kiro CLI adds `agentTaskType` for tool turns.
    *
    * If `undefined`, the translator infers agent mode from the presence of
    * tools in the dto.
@@ -104,40 +74,34 @@ export interface ClaudeToKiroOptions {
 }
 
 export function mapKiroModel(model: string): string {
-  const raw = model.trim()
-  // Normalize Cursor / Claude-CLI aliases to their Cloud Code canonical id
-  // first, then match. The model registry advertises reordered aliases such as
-  // "claude-4.6-opus-thinking" (digits-first) that MODEL_MAP_ORDERED — whose
-  // patterns are all canonical-order ("claude-opus-4-6") — would otherwise miss,
-  // letting the raw alias reach Kiro verbatim and fail with INVALID_MODEL_ID.
-  // resolveCloudCodeModel collapses every known alias to a canonical id
-  // (e.g. "claude-opus-4-6-thinking") that the patterns below do match, keeping
-  // the advertised model set and the Kiro-routable set in lock-step.
-  const canonical = resolveCloudCodeModel(raw)?.cloudCodeId
-  for (const candidate of [canonical, raw]) {
-    if (!candidate) continue
-    const lower = candidate.toLowerCase()
-    for (const [pattern, target] of MODEL_MAP_ORDERED) {
-      if (lower.includes(pattern)) {
-        return target
-      }
-    }
+  const normalized = parseModelRequest(model).normalizedBaseModel
+  const versioned = normalized.match(
+    /^claude-(opus|sonnet|haiku)-(\d+)(?:[.-](\d{1,2}))?(?:-\d{8})?(?:-thinking)?$/
+  )
+  if (versioned) {
+    return `claude-${versioned[1]}-${versioned[2]}${versioned[3] ? `.${versioned[3]}` : ""}`
   }
-  return raw
+  const reordered = normalized.match(
+    /^claude-(\d+)(?:[.-](\d{1,2}))?-(opus|sonnet|haiku)(?:-\d{8})?(?:-thinking)?$/
+  )
+  if (reordered) {
+    return `claude-${reordered[3]}-${reordered[1]}${reordered[2] ? `.${reordered[2]}` : ""}`
+  }
+  return normalized
 }
 
 /**
  * Translate a Claude `CreateMessageDto` to a Kiro payload.
  *
- * Wire shape (verified against captured KiroIDE 0.12.200 traffic):
+ * Wire shape (verified against the official CLI 2.32.0 V2 capture):
  *   {
  *     conversationState: {
  *       chatTriggerType: "MANUAL",
  *       conversationId,
- *       agentContinuationId,
+ *       agentContinuationId?,
  *       agentTaskType: "vibe",
  *       currentMessage: {
- *         userInputMessage: { content, modelId, origin: "AI_EDITOR",
+ *         userInputMessage: { content, modelId, origin: "KIRO_CLI",
  *                             userInputMessageContext? }
  *       },
  *       history?: KiroHistoryMessage[]
@@ -166,7 +130,7 @@ export function claudeToKiro(
     "Kiro agent continuation key"
   )
   const modelId = mapKiroModel(dto.model || "")
-  const origin = "AI_EDITOR"
+  const origin = "KIRO_CLI"
 
   const systemPrompt = appendLanguageDirectiveToText(
     extractSystemPromptText(dto.system),
@@ -292,8 +256,8 @@ export function claudeToKiro(
   )
 
   // Agent-mode resolution: caller can override via options.agentMode, otherwise
-  // we infer from tool presence (matches the official Kiro client, which only
-  // emits agentTaskType / agentContinuationId in its agent-mode path).
+  // we infer from tool presence. Native V2 tool captures set agentTaskType,
+  // but omit agentContinuationId rather than generating one on every send.
   const isAgentMode =
     options.agentMode ??
     (kiroTools.length > 0 || safeCurrentToolResults.length > 0)
@@ -316,8 +280,8 @@ export function claudeToKiro(
 
   if (isAgentMode) {
     payload.conversationState.agentTaskType = "vibe"
-    payload.conversationState.agentContinuationId =
-      agentContinuationId ?? randomUUID()
+    if (agentContinuationId !== undefined)
+      payload.conversationState.agentContinuationId = agentContinuationId
   }
 
   if (options.profileArn) {
@@ -342,14 +306,13 @@ export function claudeToKiro(
   }
 
   // additionalModelRequestFields — verified accepted by the live endpoint
-  // (claude-opus-4.7) at userInputMessage scope. Thinking on Opus 4.7 is
+  // at the V2 payload root. Thinking on Opus 4.7 is
   // adaptive-by-default with summarized display, which can add 5–40s of
   // `reasoningContentEvent` frames to every tool continuation. Callers can
   // override via options.thinking / options.effort.
   const amrf = buildAdditionalModelRequestFields(options)
   if (amrf) {
-    payload.conversationState.currentMessage.userInputMessage.additionalModelRequestFields =
-      amrf
+    payload.additionalModelRequestFields = amrf
   }
 
   // 抓包里顶层无 inferenceConfig（官方客户端不发）；
@@ -362,7 +325,7 @@ export function claudeToKiro(
 
 /**
  * Build the `additionalModelRequestFields` object to splice onto the
- * outbound `userInputMessage`, or return `undefined` to leave it off the
+ * outbound payload root, or return `undefined` to leave it off the
  * wire (so the backend uses its model default).
  *
  * Today we only emit the field when the caller explicitly requested

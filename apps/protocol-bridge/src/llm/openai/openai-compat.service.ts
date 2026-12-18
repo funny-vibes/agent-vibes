@@ -106,6 +106,7 @@ interface ChatCompletionRequest {
   tool_choice?: string | Record<string, unknown>
   stream: boolean
   max_tokens?: number
+  max_completion_tokens?: number
   temperature?: number
   top_p?: number
   reasoning?: { effort: string }
@@ -116,12 +117,30 @@ interface ChatCompletionRequest {
 function supportsOpenAiCompatReasoning(modelName: string): boolean {
   const normalized = modelName.toLowerCase().trim()
   return (
-    normalized.startsWith("o1") ||
-    normalized.startsWith("o3") ||
-    normalized.startsWith("o4") ||
-    normalized.startsWith("gpt-5") ||
+    /^o[1-9](?:$|[.-])/.test(normalized) ||
+    /^gpt-(?:[5-9]|\d{2,})(?:$|[.-])/.test(normalized) ||
     normalized.startsWith("codex")
   )
+}
+
+function isOpenRouterBaseUrl(baseUrl?: string): boolean {
+  if (!baseUrl) return false
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase()
+    return host === "openrouter.ai" || host.endsWith(".openrouter.ai")
+  } catch {
+    return baseUrl.toLowerCase().includes("openrouter.ai")
+  }
+}
+
+function isOfficialOpenAiBaseUrl(baseUrl?: string): boolean {
+  if (!baseUrl) return false
+  try {
+    const host = new URL(baseUrl).hostname.toLowerCase()
+    return host === "api.openai.com"
+  } catch {
+    return baseUrl.toLowerCase().includes("api.openai.com")
+  }
 }
 
 function normalizeOpenAiCompatReasoningEffort(effort: string): string {
@@ -1076,6 +1095,43 @@ export class OpenaiCompatService implements OnModuleInit {
     return this.accounts.some((account) => !isAccountDisabled(account))
   }
 
+  /** Standard file Audio API uses existing API-key accounts, not Codex OAuth. */
+  acquireAudioAccount(
+    model: string,
+    endpoint: "audio/transcriptions" | "audio/speech"
+  ) {
+    if (!this.isAvailable()) return null
+    const account = this.nextAccount(model)
+    const base = account.baseUrl
+      .replace(/\/(?:chat\/completions|responses)\/?$/, "")
+      .replace(/\/+$/, "")
+    let settled = false
+    return {
+      accountKey: account.stateKey,
+      label: account.label || "OpenAI-compatible audio",
+      accessToken: account.apiKey,
+      endpoint: `${base}/${endpoint}`,
+      headers: (_token: string) => this.buildHeadersForAccount(account, false),
+      dispatcher: this.buildProxyAgentForAccount(account),
+      refreshAccessToken: (_reason: string) => Promise.resolve(null),
+      accept: () => {
+        if (!settled) {
+          settled = true
+          this.markAccountHealthy(account, model)
+        }
+      },
+      reject: (status: number, detail: string) => {
+        if (!settled) {
+          settled = true
+          this.buildHttpFailureError(account, status, detail, model)
+        }
+      },
+      abandon: () => {
+        settled = true
+      },
+    }
+  }
+
   getConfiguredMaxContextTokens(model?: string): number | undefined {
     let resolved: number | undefined
 
@@ -1349,7 +1405,8 @@ export class OpenaiCompatService implements OnModuleInit {
    */
   private translateRequest(
     dto: CreateMessageDto,
-    stream: boolean
+    stream: boolean,
+    account?: OpenaiCompatAccount
   ): ChatCompletionRequest {
     const messages: ChatCompletionMessage[] = []
 
@@ -1524,19 +1581,49 @@ export class OpenaiCompatService implements OnModuleInit {
       stream,
     }
 
-    if (supportsOpenAiCompatReasoning(dto.model)) {
-      const effort = resolveOpenAiCompatReasoningEffort(dto)
-      request.reasoning = { effort }
-      request.reasoning_effort = effort
+    const isReasoningModel = supportsOpenAiCompatReasoning(dto.model)
+    const hasFunctionTools = Boolean(
+      dto.tools?.some((tool) => tool.type !== "web_search_20250305")
+    )
+    let reasoningEffort: string | undefined
+
+    if (isReasoningModel) {
+      reasoningEffort = resolveOpenAiCompatReasoningEffort(dto)
+      // Official OpenAI /v1/chat/completions rejects function tools combined
+      // with non-"none" reasoning_effort on GPT-6 models (requiring /v1/responses).
+      // In auto/always modes we route official OpenAI directly to /v1/responses;
+      // if Chat Completions is explicitly forced, downgrade reasoning_effort to
+      // "none" so tool calls still succeed.
+      if (
+        hasFunctionTools &&
+        reasoningEffort !== "none" &&
+        isOfficialOpenAiBaseUrl(account?.baseUrl) &&
+        /^gpt-6(?:$|[.-])/.test(dto.model.toLowerCase().trim())
+      ) {
+        reasoningEffort = "none"
+      }
+      request.reasoning_effort = reasoningEffort
+      // Non-standard `reasoning: { effort }` is an OpenRouter extension and
+      // is rejected with HTTP 400 (`unknown_parameter`) by official api.openai.com.
+      if (isOpenRouterBaseUrl(account?.baseUrl)) {
+        request.reasoning = { effort: reasoningEffort }
+      }
     }
 
     if (dto.max_tokens) {
-      request.max_tokens = dto.max_tokens
+      // OpenAI o-series and GPT-5/6+ models reject `max_tokens` with HTTP 400
+      // and require `max_completion_tokens` instead.
+      if (isReasoningModel) {
+        request.max_completion_tokens = dto.max_tokens
+      } else {
+        request.max_tokens = dto.max_tokens
+      }
     }
-    if (dto.temperature != null) {
+    const allowSamplingParams = !isReasoningModel || reasoningEffort === "none"
+    if (allowSamplingParams && dto.temperature != null) {
       request.temperature = dto.temperature
     }
-    if (dto.top_p != null) {
+    if (allowSamplingParams && dto.top_p != null) {
       request.top_p = dto.top_p
     }
 
@@ -1640,9 +1727,16 @@ export class OpenaiCompatService implements OnModuleInit {
     if (this.responsesApiMode === "never") {
       return "chat-completions"
     }
-    // Mode: auto → check per-model cache, default to chat-completions
+    // Mode: auto → check per-model cache; official OpenAI prefers /v1/responses
+    // for reasoning models (required for GPT-6 function tools + reasoning_effort).
     const cached = this.endpointPreference.get(normalizedModel)
     if (cached) return cached
+    if (
+      isOfficialOpenAiBaseUrl(account?.baseUrl) &&
+      this.isResponsesApiEligible(model)
+    ) {
+      return "responses"
+    }
     return "chat-completions"
   }
 
@@ -1694,7 +1788,10 @@ export class OpenaiCompatService implements OnModuleInit {
       endpoint === "chat-completions"
         ? status === 503 ||
           status === 404 ||
-          (status === 400 && message.includes("model"))
+          (status === 400 &&
+            /model|responses|reasoning_effort|not supported|unsupported/.test(
+              message
+            ))
         : status === 503 ||
           status === 501 ||
           status === 404 ||
@@ -1884,12 +1981,12 @@ export class OpenaiCompatService implements OnModuleInit {
     account: OpenaiCompatAccount
   ): Promise<AnthropicResponse> {
     const requestStartedAt = Date.now()
-    const request = this.translateRequest(dto, false)
+    const request = this.translateRequest(dto, false, account)
     const url = this.buildUrlForAccount(account)
     const headers = this.buildHeadersForAccount(account, false)
 
     this.logger.log(
-      `[OpenAI-Compat] Non-stream request: model=${request.model}, url=${url}, reasoning=${JSON.stringify(request.reasoning || null)}`
+      `[OpenAI-Compat] Non-stream request: model=${request.model}, url=${url}, reasoning_effort=${request.reasoning_effort || "none"}`
     )
 
     const fetchOptions: RequestInit & { dispatcher?: unknown } = {
@@ -2096,12 +2193,12 @@ export class OpenaiCompatService implements OnModuleInit {
     abortSignal?: AbortSignal
   ): AsyncGenerator<string, void, unknown> {
     const requestStartedAt = Date.now()
-    const request = this.translateRequest(dto, true)
+    const request = this.translateRequest(dto, true, account)
     const url = this.buildUrlForAccount(account)
     const headers = this.buildHeadersForAccount(account, true)
 
     this.logger.log(
-      `[OpenAI-Compat] Stream request: model=${request.model}, url=${url}, reasoning=${JSON.stringify(request.reasoning || null)}`
+      `[OpenAI-Compat] Stream request: model=${request.model}, url=${url}, reasoning_effort=${request.reasoning_effort || "none"}`
     )
 
     const fetchOptions: RequestInit & { dispatcher?: unknown } = {

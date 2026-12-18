@@ -1,12 +1,12 @@
 """
 Kiro Traffic Capture - mitmproxy addon
 =======================================
-Captures and pretty-prints traffic between agent-vibes and Kiro/AWS CodeWhisperer APIs.
+Captures and pretty-prints traffic between agent-vibes and Kiro CLI APIs.
 
 Usage:
-  npm run capture:kiro:start   # switches system proxy to mitmdump, upstream to Clash
-  npm run capture:kiro:stop    # restores system proxy to Clash
-  npm run capture:kiro:status  # check current state
+  npm run kiro:capture:start   # routes Kiro hosts via mitmdump in Clash runtime config
+  npm run kiro:capture:stop    # removes the capture routing patch
+  npm run kiro:capture:status  # check current state
 
 Logs are saved to: kiro_traffic.log (same directory)
 """
@@ -26,9 +26,10 @@ from mitmproxy import http
 # ============================================================
 
 TARGET_DOMAINS = [
-    "q.us-east-1.amazonaws.com",
-    "codewhisperer.us-east-1.amazonaws.com",
+    "runtime.us-east-1.kiro.dev",
+    "management.us-east-1.kiro.dev",
     "oidc.us-east-1.amazonaws.com",
+    "prod.us-east-1.auth.desktop.kiro.dev",
 ]
 
 HIGHLIGHT_PATHS = [

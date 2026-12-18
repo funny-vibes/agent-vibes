@@ -904,6 +904,12 @@ export interface SessionLifecycleRecord {
   /** Exact Cursor protocol enum; persisted and replayed without coercion. */
   thinkingLevel: CursorThinkingLevel
   thinkingDetailsRequested: boolean
+  /**
+   * Request-scoped: emit InteractionUpdate.model_call_completed after each
+   * provider model message when the client sets emit_model_call_usage.
+   * Not persisted across reloads; refreshed on the next AgentRunRequest.
+   */
+  emitModelCallUsage: boolean
   isAgentic: boolean
   supportedTools: string[]
   discoveredTools: Set<string>
@@ -4752,6 +4758,8 @@ export class SessionLifecycleService implements OnModuleInit, OnModuleDestroy {
       lastAssistantModel: persisted.lastAssistantModel,
       thinkingLevel: persisted.thinkingLevel,
       thinkingDetailsRequested: persisted.thinkingDetailsRequested,
+      // Request-scoped capability; next AgentRunRequest refreshes it.
+      emitModelCallUsage: false,
       isAgentic: persisted.isAgentic,
       supportedTools: freezeCacheKeyArray(persisted.supportedTools, []),
       // discoveredTools is intentionally not persisted: a tool's full
@@ -5055,6 +5063,7 @@ export class SessionLifecycleService implements OnModuleInit, OnModuleDestroy {
             ),
       thinkingDetailsRequested:
         initialRequest?.thinkingDetailsRequested === true,
+      emitModelCallUsage: initialRequest?.emitModelCallUsage === true,
       isAgentic: initialRequest?.isAgentic || false,
       supportedTools: freezeCacheKeyArray(initialRequest?.supportedTools, []),
       discoveredTools: new Set<string>(),
@@ -5408,6 +5417,13 @@ export class SessionLifecycleService implements OnModuleInit, OnModuleDestroy {
       preparedSession.thinkingDetailsRequested =
         initialRequest.thinkingDetailsRequested === true
     }
+    if (
+      canClearRequestScopedFields &&
+      initialRequest?.emitModelCallUsage !== undefined
+    ) {
+      preparedSession.emitModelCallUsage =
+        initialRequest.emitModelCallUsage === true
+    }
     if (canClearRequestScopedFields && initialRequest?.supportedTools) {
       preparedSession.supportedTools = freezeCacheKeyArray(
         initialRequest.supportedTools,
@@ -5626,6 +5642,14 @@ export class SessionLifecycleService implements OnModuleInit, OnModuleDestroy {
 
     if (!persistedDuringCall) {
       this.schedulePersist(conversationId)
+    }
+    const nextQueryId =
+      initialRequest?.cursorWire?.agentRunRequest?.nextInteractionQueryId
+    if (nextQueryId !== undefined) {
+      this.sessionStream.observeNextInteractionQueryId(
+        conversationId,
+        nextQueryId
+      )
     }
     return session
   }

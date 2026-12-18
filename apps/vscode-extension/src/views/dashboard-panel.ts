@@ -15,7 +15,6 @@ import {
   translateChecksumStatusDesc,
   translateCursorBuildUnknown,
   translateNotFound,
-  translateOnOff,
   translatePatchResetHint,
 } from "../i18n/dashboard-i18n"
 import { t, tFmt } from "../i18n/messages-i18n"
@@ -446,8 +445,8 @@ export class DashboardPanel {
         break
 
       case "importKiroToken":
-        if (msg.raw) {
-          this.handleImportKiroToken(msg.raw)
+        if (typeof msg.raw === "string") {
+          void this.handleImportKiroToken(msg.raw)
         }
         break
 
@@ -1159,8 +1158,25 @@ export class DashboardPanel {
       : "Unknown"
     const cursorBuildValue = translateCursorBuildUnknown(locale, cursorBuildRaw)
     const cursorChecksumsStatus = this.cursorChecksums.getStatus()
-    const checksumToggleValue =
-      cursorChecksumsStatus.differsFromBaseline === true
+    const checksumStatusValueRaw = !cursorChecksumsStatus.productExists
+      ? "Not found"
+      : cursorChecksumsStatus.differsFromBaseline === true
+        ? "Updated"
+        : cursorChecksumsStatus.allMatched
+          ? "Matched"
+          : `Mismatch ${cursorChecksumsStatus.mismatchCount}`
+    const checksumStatusValue =
+      locale === "zh"
+        ? checksumStatusValueRaw === "Not found"
+          ? "未找到"
+          : checksumStatusValueRaw === "Updated"
+            ? "已更新"
+            : checksumStatusValueRaw === "Matched"
+              ? "已匹配"
+              : checksumStatusValueRaw.startsWith("Mismatch ")
+                ? `不匹配 ${checksumStatusValueRaw.slice("Mismatch ".length)}`
+                : checksumStatusValueRaw
+        : checksumStatusValueRaw
     const checksumStatusDescRaw = !cursorChecksumsStatus.productExists
       ? "Cursor product.json was not found in a supported install location."
       : cursorChecksumsStatus.differsFromBaseline === true
@@ -1172,6 +1188,10 @@ export class DashboardPanel {
       locale,
       checksumStatusDescRaw
     )
+    const canApplyChecksums =
+      cursorChecksumsStatus.productExists &&
+      cursorChecksumsStatus.hasChecksums &&
+      !cursorChecksumsStatus.allMatched
     const idlePatchStatus =
       this.cursorPatchService.getIdleExtensionHostKillerStatus()
     const agentInputDockStatus =
@@ -1190,27 +1210,6 @@ export class DashboardPanel {
       bridgeEndpointLifecycle.state === "stale_after_cursor_update"
     const bridgeEndpointUpdateUnsupported =
       bridgeEndpointLifecycle.state === "unsupported_cursor_update"
-    const bridgeEndpointPatchValue = !bridgeEndpointPatchStatus.fileExists
-      ? translateNotFound(locale, "Not found")
-      : bridgeEndpointPatchStatus.applied
-        ? translateOnOff(locale, "On")
-        : bridgeEndpointUpdateStale
-          ? locale === "zh"
-            ? "更新后失效"
-            : "Stale after update"
-          : bridgeEndpointUpdateUnsupported
-            ? locale === "zh"
-              ? "版本不兼容"
-              : "Unsupported build"
-            : bridgeEndpointPatchStatus.requiresPortUpdate
-              ? locale === "zh"
-                ? "需更新"
-                : "Update needed"
-              : bridgeEndpointPatchStatus.canApply
-                ? translateOnOff(locale, "Off")
-                : locale === "zh"
-                  ? "不可用"
-                  : "Unavailable"
     const bridgeEndpointCoverage = bridgeEndpointPatchStatus.coverage
     const bridgeEndpointCoverageHint =
       locale === "zh"
@@ -1222,8 +1221,8 @@ export class DashboardPanel {
         : "Cursor workbench file was not found."
       : bridgeEndpointPatchStatus.applied
         ? locale === "zh"
-          ? `Cursor 已直连 ${bridgeEndpointPatchStatus.endpointUrl}，无需 hosts 或本机端口转发。`
-          : `Cursor connects directly to ${bridgeEndpointPatchStatus.endpointUrl}; hosts and local port forwarding are not required.`
+          ? `已应用：Cursor 已直连 ${bridgeEndpointPatchStatus.endpointUrl}。关闭可还原该补丁；全部还原请用 Reset All。`
+          : `Applied: Cursor connects directly to ${bridgeEndpointPatchStatus.endpointUrl}. Turn off to restore this patch; use Reset All to restore everything.`
         : bridgeEndpointUpdateStale
           ? locale === "zh"
             ? `检测到 Cursor 已从 ${bridgeEndpointLifecycle.lastInstallVersion || "旧版本"} 更新到 ${bridgeEndpointLifecycle.currentInstallVersion || "当前版本"}，直连补丁需要重新应用。`
@@ -1253,44 +1252,35 @@ export class DashboardPanel {
       (bridgeEndpointLifecycle.canReapply ||
         (bridgeEndpointPatchStatus.canApply &&
           !bridgeEndpointPatchStatus.applied))
-    const idlePatchValue = !idlePatchStatus.fileExists
-      ? translateNotFound(locale, "Not found")
-      : idlePatchStatus.applied
-        ? translateOnOff(locale, "On")
-        : idlePatchStatus.canApply
-          ? translateOnOff(locale, "Off")
-          : locale === "zh"
-            ? "不可用"
-            : "Unavailable"
+    const idleDesired = this.config.idleExtensionHostKillerEnabled
     const idlePatchHint = !idlePatchStatus.fileExists
       ? locale === "zh"
         ? "未找到 Cursor workbench 文件。"
         : "Cursor workbench file was not found."
-      : idlePatchStatus.applied && idlePatchStatus.managedBaseline
-        ? locale === "zh"
-          ? "补丁已生效，并已纳入重置基线。"
-          : "Patch is active and managed by the reset baseline."
-        : idlePatchStatus.applied && idlePatchStatus.legacyBackupClean
+      : idlePatchStatus.applied
+        ? idleDesired
           ? locale === "zh"
-            ? "补丁已生效；点击应用可把原始备份纳入重置基线。"
-            : "Patch is active; click Apply to register its original backup for Reset All."
-          : idlePatchStatus.applied
+            ? "已应用。关闭可还原该补丁；全部还原请用 Reset All。"
+            : "Applied. Turn off to restore this patch; use Reset All to restore everything."
+          : locale === "zh"
+            ? "文件仍带补丁，但设置已关闭；将在同步后卸载。"
+            : "Files still have the patch while the setting is off; it will be removed on sync."
+        : idlePatchStatus.canApply
+          ? idleDesired
             ? locale === "zh"
-              ? "补丁已生效，但未找到可用于重置的原始备份。"
-              : "Patch is active, but no clean original backup was found for Reset All."
-            : idlePatchStatus.canApply
-              ? locale === "zh"
-                ? "阻止 Cursor 在空闲时停止扩展宿主，降低长会话中断概率。"
-                : "Prevents Cursor from stopping extension hosts during long idle sessions."
-              : locale === "zh"
-                ? "当前 Cursor 构建未匹配到可应用的补丁位置。"
-                : "No matching patch location was found in this Cursor build."
-    const canApplyIdlePatch =
-      idlePatchStatus.fileExists &&
-      ((!idlePatchStatus.applied && idlePatchStatus.canApply) ||
-        (idlePatchStatus.applied &&
-          !idlePatchStatus.managedBaseline &&
-          idlePatchStatus.legacyBackupClean))
+              ? "设置已开启但尚未应用；将自动应用或可手动开启。"
+              : "Setting is on but not applied yet; it will apply automatically or you can enable it."
+            : locale === "zh"
+              ? "当前已关闭。开启后可阻止 Cursor 在空闲时停止扩展宿主。"
+              : "Currently disabled. Enable to prevent Cursor from stopping extension hosts while idle."
+          : locale === "zh"
+            ? "当前 Cursor 构建未匹配到可应用的补丁位置。"
+            : "No matching patch location was found in this Cursor build."
+    const idleKillerToggleDisabled =
+      !idlePatchStatus.fileExists ||
+      (idlePatchStatus.applied
+        ? !idlePatchStatus.managedBaseline
+        : !idlePatchStatus.canApply)
     const agentInputDockHint = !agentInputDockStatus.fileExists
       ? locale === "zh"
         ? "未找到 Cursor workbench 文件。"
@@ -1646,34 +1636,27 @@ export class DashboardPanel {
               {
                 label: st.groups.patch.items.bridgeEndpoint.label,
                 desc: st.groups.patch.items.bridgeEndpoint.desc,
-                type: "actions",
-                value: bridgeEndpointPatchValue,
+                type: "commandToggle",
+                value: bridgeEndpointPatchStatus.applied,
                 hint: bridgeEndpointPatchHint,
-                actions: [
-                  {
-                    label: bridgeEndpointPatchStatus.requiresPortUpdate
-                      ? st.patch.updateBridgeEndpoint
-                      : st.patch.applyBridgeEndpoint,
-                    command: CMD.APPLY_CURSOR_BRIDGE_ENDPOINT_PATCH,
-                    tone: "secondary",
-                    disabled: !canApplyBridgeEndpointPatch,
-                  },
-                ],
+                onCommand: CMD.APPLY_CURSOR_BRIDGE_ENDPOINT_PATCH,
+                offCommand: CMD.DISABLE_CURSOR_BRIDGE_ENDPOINT_PATCH,
+                disabled:
+                  !bridgeEndpointPatchStatus.fileExists ||
+                  (bridgeEndpointPatchStatus.applied
+                    ? !bridgeEndpointPatchStatus.managedBaseline &&
+                      !bridgeEndpointPatchStatus.requiresPortUpdate
+                    : !canApplyBridgeEndpointPatch),
               },
               {
                 label: st.groups.patch.items.idleKiller.label,
                 desc: st.groups.patch.items.idleKiller.desc,
-                type: "actions",
-                value: idlePatchValue,
+                type: "commandToggle",
+                value: idlePatchStatus.applied,
                 hint: idlePatchHint,
-                actions: [
-                  {
-                    label: st.patch.applyIdleKiller,
-                    command: CMD.APPLY_CURSOR_IDLE_KILLER_PATCH,
-                    tone: "secondary",
-                    disabled: !canApplyIdlePatch,
-                  },
-                ],
+                onCommand: CMD.APPLY_CURSOR_IDLE_KILLER_PATCH,
+                offCommand: CMD.DISABLE_CURSOR_IDLE_KILLER_PATCH,
+                disabled: idleKillerToggleDisabled,
               },
               {
                 label: st.groups.patch.items.agentInputDock.label,
@@ -1709,11 +1692,17 @@ export class DashboardPanel {
               {
                 label: st.groups.patch.items.fixChecksums.label,
                 desc: st.groups.patch.items.fixChecksums.desc,
-                value: translateOnOff(
-                  locale,
-                  checksumToggleValue ? "On" : "Off"
-                ),
+                type: "actions",
+                value: checksumStatusValue,
                 hint: checksumStatusDesc,
+                actions: [
+                  {
+                    label: st.patch.fixChecksumsLabel,
+                    command: CMD.APPLY_CURSOR_CHECKSUMS,
+                    tone: "secondary",
+                    disabled: !canApplyChecksums,
+                  },
+                ],
               },
               {
                 label: st.groups.patch.items.resetPatches.label,
@@ -2657,30 +2646,45 @@ export class DashboardPanel {
   /**
    * Kiro manual token paste — calls bridge /api/kiro/import.
    */
-  private handleImportKiroToken(raw: string): void {
-    this.callBridgeApi<{
-      imported: number
-      accountCount: number
-      error?: string
-    }>("/api/kiro/import", "POST", { raw })
-      .then((result) => {
-        if (result?.error) {
-          vscode.window.showErrorMessage(`Kiro import: ${result.error}`)
-        } else if (result && result.imported > 0) {
-          vscode.window.showInformationMessage(
-            `Kiro: imported ${result.imported} account(s)`
-          )
-        } else {
-          vscode.window.showWarningMessage(
-            "Kiro: no valid tokens found in the pasted JSON"
-          )
-        }
-        this.sendAllData()
+  private async handleImportKiroToken(raw: string): Promise<void> {
+    try {
+      if (this.bridge.state !== "running") {
+        throw new Error(t("dash.kiro.importBridgeNotRunning"))
+      }
+      const result = await this.callBridgeApi<{
+        imported: number
+        skipped: number
+        accountCount: number
+        error?: string
+      }>("/api/kiro/import", "POST", { raw })
+      if (!result) {
+        throw new Error(t("dash.kiro.importNoResponse"))
+      }
+      if (result.error) throw new Error(result.error)
+      if (!(result.imported > 0)) {
+        throw new Error(t("dash.kiro.importNoTokens"))
+      }
+      this.panel.webview.postMessage({
+        type: "kiroImportStatus",
+        data: { status: "success" },
       })
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err)
-        vscode.window.showErrorMessage(`Kiro import failed: ${msg}`)
+      vscode.window.showInformationMessage(
+        tFmt("dash.kiro.imported", {
+          imported: result.imported,
+          skipped: result.skipped,
+        })
+      )
+      this.sendAllData()
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err)
+      this.panel.webview.postMessage({
+        type: "kiroImportStatus",
+        data: {
+          status: "error",
+          message: tFmt("dash.kiro.importFailed", { message }),
+        },
       })
+    }
   }
 
   /**

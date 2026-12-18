@@ -1,3 +1,8 @@
+import { toJson } from "@bufbuild/protobuf"
+import {
+  InteractionResponseMetadataSchema,
+  MessageSenderSchema,
+} from "../../../gen/agent/v1_pb"
 import { assertLocalCursorAttachments } from "../codec/cursor-attachment-reference"
 import type { ContentBlock, ImageBlock } from "../../../context/types"
 import { requireExactDurableIdentifier } from "../../../context/durable-identifier"
@@ -252,6 +257,8 @@ function projectUserMessageActionMessage(
       content.push({ type: "text", text: rendered })
     }
   }
+  if (userMessage.forkedContext)
+    content.push({ type: "text", text: userMessage.forkedContext })
   const text = hasTextBlob
     ? decodeTextBlob(textBlobId!, resolver, placement)
     : userMessage.text
@@ -297,6 +304,18 @@ function projectUserMessageActionMessage(
       ...(userMessage.completedAtMs !== undefined
         ? { completedAtMs: userMessage.completedAtMs.toString() }
         : {}),
+      sentByAgentId: userMessage.sentByAgentId,
+      sentByVoiceCall: userMessage.sentByVoiceCall,
+      sender: userMessage.sender
+        ? toJson(MessageSenderSchema, userMessage.sender)
+        : undefined,
+      interactionResponse: userMessage.simulatedMessageMetadata
+        ?.interactionResponse
+        ? toJson(
+            InteractionResponseMetadataSchema,
+            userMessage.simulatedMessageMetadata.interactionResponse
+          )
+        : undefined,
       hookAdditionalContexts: userMessage.hookAdditionalContexts.map(
         (context) => ({
           hookEventName: context.hookEventName,
@@ -428,7 +447,8 @@ function assertContentOrder(
  * frame remains available in CursorWireStore for diagnosis/replay.
  */
 export function projectCursorConversationHistory(
-  entries: readonly CursorConversationEntry[]
+  entries: readonly CursorConversationEntry[],
+  precedingMessages: readonly { role: string; content: unknown }[] = []
 ): CursorHistoryProjection {
   const historyEntries: CursorHistoryEntry[] = []
   for (const entry of entries) {
@@ -458,6 +478,17 @@ export function projectCursorConversationHistory(
   const messages: CursorHistoryProjectedMessage[] = []
   const openToolCalls = new Map<string, string>()
   const seenToolCallIds = new Set<string>()
+  for (const message of precedingMessages) {
+    if (!Array.isArray(message.content)) continue
+    for (const block of message.content as ContentBlock[]) {
+      if (message.role === "assistant" && block.type === "tool_use") {
+        seenToolCallIds.add(block.id)
+        openToolCalls.set(block.id, block.name)
+      } else if (block.type === "tool_result") {
+        openToolCalls.delete(block.tool_use_id)
+      }
+    }
+  }
 
   for (const group of groups) {
     const first = group[0]!

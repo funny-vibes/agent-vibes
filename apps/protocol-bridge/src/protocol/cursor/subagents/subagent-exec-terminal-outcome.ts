@@ -1,3 +1,4 @@
+import { formatCursorMcpResult } from "../tools/cursor-mcp-result"
 import { fromBinary } from "@bufbuild/protobuf"
 import {
   type DeleteResult,
@@ -385,7 +386,7 @@ function projectMcpResult(
       }
       return createMcpSuccessTerminalOutcome(
         resultCase,
-        content.length > 0 ? content.join("\n") : "[mcp success] (no content)",
+        formatCursorMcpResult(result),
         success.isError
       )
     }
@@ -394,7 +395,7 @@ function projectMcpResult(
         resultCase,
         "error",
         "error",
-        `[mcp error]${result.result.value.error ? ` ${result.result.value.error}` : ""}`
+        formatCursorMcpResult(result)
       )
     case "rejected":
       return createTerminalOutcome(
@@ -417,9 +418,7 @@ function projectMcpResult(
         resultCase,
         "toolNotFound",
         "tool_not_found",
-        `[mcp tool not found]${
-          result.result.value.name ? ` ${result.result.value.name}` : ""
-        }`
+        formatCursorMcpResult(result)
       )
     case "serverNotFound":
       return createTerminalOutcome(

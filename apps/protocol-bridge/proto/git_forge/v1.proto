@@ -1,6 +1,12 @@
 syntax = "proto3";
 package git_forge.v1;
 
+enum CanMergeCacheOnlyOutcome {
+  CAN_MERGE_CACHE_ONLY_OUTCOME_UNSPECIFIED = 0;
+  CAN_MERGE_CACHE_ONLY_OUTCOME_HIT = 1;
+  CAN_MERGE_CACHE_ONLY_OUTCOME_MISS = 2;
+}
+
 enum ChangeKind {
   CHANGE_KIND_UNSPECIFIED = 0;
   CHANGE_KIND_ADDED = 1;
@@ -8,6 +14,12 @@ enum ChangeKind {
   CHANGE_KIND_MODIFIED = 3;
   CHANGE_KIND_RENAMED = 4;
   CHANGE_KIND_COPIED = 5;
+}
+
+enum CommitActivityLineStats {
+  COMMIT_ACTIVITY_LINE_STATS_UNSPECIFIED = 0;
+  COMMIT_ACTIVITY_LINE_STATS_INCLUDED = 1;
+  COMMIT_ACTIVITY_LINE_STATS_OMITTED_TOO_MANY_COMMITS = 2;
 }
 
 enum CommitFileMode {
@@ -34,16 +46,30 @@ enum FileMode {
   FILE_MODE_GITLINK = 4;
 }
 
+enum GeneratedAttributesRevision {
+  GENERATED_ATTRIBUTES_REVISION_UNSPECIFIED = 0;
+  GENERATED_ATTRIBUTES_REVISION_MERGE_BASE = 1;
+  GENERATED_ATTRIBUTES_REVISION_HEAD = 2;
+  GENERATED_ATTRIBUTES_REVISION_OFF = 3;
+}
+
 enum GrepLineKind {
   GREP_LINE_KIND_UNSPECIFIED = 0;
   GREP_LINE_KIND_MATCH = 1;
   GREP_LINE_KIND_CONTEXT = 2;
 }
 
-enum ListCommitsSort {
-  LIST_COMMITS_SORT_UNSPECIFIED = 0;
-  LIST_COMMITS_SORT_COMMIT_TIME = 1;
-  LIST_COMMITS_SORT_TOPOLOGICAL = 2;
+enum GrepPriority {
+  GREP_PRIORITY_UNSPECIFIED = 0;
+  GREP_PRIORITY_INTERACTIVE = 1;
+  GREP_PRIORITY_BACKGROUND = 2;
+}
+
+enum LfsUnresolvedReason {
+  LFS_UNRESOLVED_REASON_UNSPECIFIED = 0;
+  LFS_UNRESOLVED_REASON_MISSING_OBJECT = 1;
+  LFS_UNRESOLVED_REASON_TOO_LARGE = 2;
+  LFS_UNRESOLVED_REASON_STORAGE_ERROR = 3;
 }
 
 enum ListRefsFilter {
@@ -59,36 +85,11 @@ enum MergeMode {
   MERGE_MODE_SQUASH = 2;
 }
 
-message BatchGetBlobOidsRequest {
-  string repo_uuid = 1;
-  string revision = 2;
-  repeated string paths = 3;
-}
-
-message BatchGetBlobOidsResponse {
-  repeated PH_git_forge_v1_BlobOidResult results = 1;
-  string resolved_commit_sha = 2;
-}
-
-message BatchGetCommitMetadataRequest {
-  string repo_uuid = 1;
-  repeated string revisions = 2;
-}
-
-message BatchGetCommitMetadataResponse {
-  repeated PH_git_forge_v1_BatchGetCommitMetadataResult results = 1;
-}
-
-message BatchGetCommitMetadataResult {
-  string revision = 1;
-  PH_git_forge_v1_CommitMetadata metadata = 2;
-}
-
-message BatchGetRepoContentRequest {
-  string repo_uuid = 1;
-  string revision = 2;
-  repeated string paths = 3;
-  optional uint64 max_file_size = 4;
+enum MergeRenameMode {
+  MERGE_RENAME_MODE_UNSPECIFIED = 0;
+  MERGE_RENAME_MODE_CAPPED = 1;
+  MERGE_RENAME_MODE_CAPPED_WITH_LINEAGE_SHADOW = 2;
+  MERGE_RENAME_MODE_LINEAGE = 3;
 }
 
 message BatchGetRepoContentResponse {
@@ -116,30 +117,13 @@ message BlameLineRange {
   uint32 len = 3;
 }
 
-message BlobOidResult {
-  string path = 1;
-  bool found = 2;
-  string blob_oid = 3;
-}
-
-message BranchDeletion {
-  string target_ref = 1;
-  string expected_head_sha = 2;
-}
-
-message CanMergeRequest {
-  string repo_uuid = 1;
-  string ours = 2;
-  string theirs = 3;
-  uint64 change_number = 4;
-  PH_git_forge_v1_MergeMode mode = 7;
-  bool use_git_conflict_semantics = 8;
-}
-
 message CanMergeResponse {
   bool can_merge_without_conflicts = 1;
   optional bytes merged_tree_sha = 2;
   repeated string conflicted_paths = 3;
+  PH_git_forge_v1_MergeRenameMode rename_mode = 4;
+  PH_git_forge_v1_CanMergeCacheOnlyOutcome cache_only_outcome = 5;
+  bool conflicted_paths_truncated = 6;
 }
 
 message Commit {
@@ -150,6 +134,30 @@ message Commit {
   repeated string parent_shas = 5;
   string tree_sha = 7;
   optional string change_id = 8;
+}
+
+message CommitActivityContributor {
+  string name = 1;
+  string email = 2;
+  uint32 commits = 3;
+  repeated PH_git_forge_v1_CommitActivityWeek weeks = 4;
+  uint64 additions = 5;
+  uint64 deletions = 6;
+  string key = 7;
+  repeated PH_git_forge_v1_CommitActivityDay days = 8;
+}
+
+message CommitActivityDay {
+  int64 day_start = 1;
+  uint32 commits = 2;
+}
+
+message CommitActivityWeek {
+  int64 week_start = 1;
+  uint32 commits = 2;
+  uint64 additions = 3;
+  uint64 deletions = 4;
+  uint32 line_stats_partial_commits = 5;
 }
 
 message CommitDiff2Chunk {
@@ -206,19 +214,6 @@ message CommitFileUpsert {
   PH_git_forge_v1_CommitFileMode mode = 2;
 }
 
-message CommitMetadata {
-  string sha = 1;
-  PH_git_forge_v1_Signature author = 2;
-  PH_git_forge_v1_Signature committer = 3;
-  string message = 4;
-}
-
-message CompareCommitsRequest {
-  string repo_uuid = 1;
-  string base_revision = 2;
-  string head_revision = 3;
-}
-
 message CompareCommitsResponse {
   PH_git_forge_v1_CompareCommitsStatus status = 1;
   int32 ahead_by = 2;
@@ -226,115 +221,6 @@ message CompareCommitsResponse {
   string base_commit_sha = 4;
   string head_commit_sha = 5;
   string merge_base_commit_sha = 6;
-}
-
-message ComputeMergeCommitRequest {
-  string repo_uuid = 1;
-  string ours_sha = 2;
-  string theirs_sha = 3;
-  string message = 4;
-  PH_git_forge_v1_Signature author = 5;
-  PH_git_forge_v1_Signature committer = 6;
-  PH_git_forge_v1_MergeMode mode = 7;
-}
-
-message ComputeMergeCommitResponse {
-  string merge_commit_sha = 1;
-  bytes packfile = 2;
-}
-
-message CreateBranchRequest {
-  string repo_uuid = 1;
-  string target_ref = 2;
-  string new_head_sha = 3;
-}
-
-message CreateBranchResponse {
-  string new_head_sha = 1;
-  string wal_entry_key = 2;
-  bool unchanged = 3;
-}
-
-message CreateCommitFromFilesRequest {
-  string repo_uuid = 1;
-  string target_ref = 2;
-  optional string expected_head_sha = 3;
-  string message = 4;
-  PH_git_forge_v1_Signature author = 5;
-  optional PH_git_forge_v1_Signature committer = 6;
-  repeated PH_git_forge_v1_CommitFileOperation files = 7;
-}
-
-message CreateCommitFromFilesResponse {
-  string commit_sha = 1;
-  string tree_sha = 2;
-  string old_head_sha = 3;
-  string wal_entry_key = 4;
-}
-
-message CreateMergeCommitRequest {
-  string repo_uuid = 1;
-  optional string ours_sha = 2;
-  optional string theirs_sha = 3;
-  string ours_ref = 4;
-  string theirs_ref = 5;
-  string message = 6;
-  PH_git_forge_v1_Signature author = 7;
-  PH_git_forge_v1_Signature committer = 8;
-  uint64 change_number = 9;
-  PH_git_forge_v1_MergeMode mode = 10;
-  optional string push_authorization = 11;
-}
-
-message CreateMergeCommitResponse {
-  string merge_commit_sha = 1;
-  string wal_entry_key = 2;
-}
-
-message CreateRepoRequest {
-  string repo_uuid = 1;
-}
-
-message CreateRepoResponse {
-}
-
-message CreateRevertBranchConflict {
-  repeated string conflicted_paths = 1;
-}
-
-message CreateRevertBranchRequest {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-  string base_ref = 3;
-  string branch_ref = 4;
-  string message = 5;
-  PH_git_forge_v1_Signature author = 6;
-  optional PH_git_forge_v1_Signature committer = 7;
-}
-
-message CreateRevertBranchResponse {
-  oneof result {
-    PH_git_forge_v1_CreateRevertBranchSuccess success = 1;
-    PH_git_forge_v1_CreateRevertBranchConflict conflict = 2;
-  }
-}
-
-message CreateRevertBranchSuccess {
-  string revert_commit_sha = 1;
-  string base_sha = 2;
-  string wal_entry_key = 3;
-}
-
-message DeleteBranchesRequest {
-  string repo_uuid = 1;
-  repeated PH_git_forge_v1_BranchDeletion branches = 2;
-}
-
-message DeleteBranchesResponse {
-  uint32 deleted_count = 1;
-  uint32 missing_count = 2;
-  string wal_entry_key = 3;
-  bool unchanged = 4;
 }
 
 message DiffEntry {
@@ -348,6 +234,7 @@ message DiffEntry {
   optional PH_git_forge_v1_FileStats stats = 8;
   optional string patch = 9;
   optional bool is_generated = 10;
+  optional bool linguist_generated_attribute = 11;
 }
 
 message DiffHeader {
@@ -362,38 +249,22 @@ message DirectoryContent {
   string sha = 2;
 }
 
-message FastForwardRefRequest {
-  string repo_uuid = 1;
-  string target_ref = 2;
-  string expected_head_sha = 3;
-  string new_head_sha = 4;
-}
-
-message FastForwardRefResponse {
-  string old_head_sha = 1;
-  string new_head_sha = 2;
-  string wal_entry_key = 3;
-  bool unchanged = 4;
-}
-
 message FileContent {
   string size = 1;
   string encoding = 2;
   string content = 3;
   string sha = 4;
+  PH_git_forge_v1_LfsInfo lfs = 5;
+  map<string, string> media_proxy = 6;
 }
 
 message FileHistoryCommitEntry {
   PH_git_forge_v1_ShortCommit commit = 1;
   optional string diff_base_commit_sha = 2;
   optional PH_git_forge_v1_FileStats path_stats = 8;
-}
-
-message FileHistoryWithDiffStatsChunk {
-  repeated PH_git_forge_v1_FileHistoryCommitEntry entries = 1;
-  bool exhausted = 2;
-  bool scan_truncated = 3;
-  optional string resume_commit_sha = 4;
+  optional string path = 9;
+  optional string renamed_from_path = 10;
+  bool rename_not_checked = 11;
 }
 
 message FileStats {
@@ -402,25 +273,22 @@ message FileStats {
   bool is_binary = 3;
 }
 
-message GetBlameRequest {
-  string repo_uuid = 1;
-  string start_commit_sha = 2;
-  string path = 3;
-}
-
-message GetBlobRequest {
-  string repo_uuid = 1;
-  string blob_sha = 2;
-}
-
 message GetBlobResponse {
   PH_git_forge_v1_FileContent blob = 1;
 }
 
-message GetCommitChangedPathsRequest {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-  optional string base_commit_sha = 3;
+message GetCommitActivityResponse {
+  string commit_sha = 1;
+  repeated PH_git_forge_v1_CommitActivityWeek weeks = 2;
+  repeated PH_git_forge_v1_CommitActivityContributor contributors = 3;
+  uint32 total_commits = 4;
+  uint32 total_contributors = 5;
+  bool truncated = 6;
+  PH_git_forge_v1_CommitActivityLineStats line_stats = 7;
+  uint32 line_stats_partial_commits = 8;
+  bool base_is_ancestor = 9;
+  bool days_included = 10;
+  string root_commit_sha = 11;
 }
 
 message GetCommitChangedPathsResponse {
@@ -428,50 +296,13 @@ message GetCommitChangedPathsResponse {
   repeated PH_git_forge_v1_DiffEntry entries = 2;
 }
 
-message GetCommitDiff2Request {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-  optional string base_commit_sha = 3;
-  bool include_patches = 4;
-  repeated string paths = 5;
-}
-
-message GetCommitDiffRequest {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-  optional string base_commit_sha = 3;
-  bool include_patches = 4;
-  repeated string paths = 5;
-  optional uint32 page_size = 6;
-  optional string page_cursor = 7;
-}
-
-message GetCommitDiffStatsRequest {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-  optional string base_commit_sha = 3;
-}
-
 message GetCommitDiffStatsResponse {
   optional string base_commit_sha = 1;
   PH_git_forge_v1_CommitDiffStats stats = 2;
 }
 
-message GetCommitRequest {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-}
-
 message GetCommitResponse {
   PH_git_forge_v1_Commit commit = 1;
-}
-
-message GetDefaultBranchRequest {
-  string repo_uuid = 1;
-}
-
-message GetDefaultBranchResponse {
-  string default_branch = 1;
 }
 
 message GetFileHistoryPageWithDiffStatsResponse {
@@ -480,38 +311,8 @@ message GetFileHistoryPageWithDiffStatsResponse {
   optional string next_cursor = 3;
 }
 
-message GetFileHistoryRequest {
-  string repo_uuid = 1;
-  string start_commit_sha = 2;
-  optional string path = 3;
-  uint32 max_commits = 4;
-}
-
 message GetFileHistoryResponse {
   repeated PH_git_forge_v1_ShortCommit commits = 1;
-}
-
-message GetFileHistoryWithDiffStatsRequest {
-  string repo_uuid = 1;
-  string start_commit_sha = 2;
-  optional string path = 3;
-  uint32 max_commits = 4;
-  optional string next_cursor = 5;
-  bool include_diff_stats = 6;
-  optional uint32 max_commits_scanned = 7;
-}
-
-message GetFileHistoryWithDiffStatsResponse {
-  repeated PH_git_forge_v1_FileHistoryCommitEntry entries = 1;
-  bool has_more = 2;
-  optional string next_cursor = 3;
-}
-
-message GetFuzzyPathsRequest {
-  string repo_uuid = 1;
-  string commit_sha = 2;
-  string query = 3;
-  uint32 limit = 4;
 }
 
 message GetFuzzyPathsResponse {
@@ -519,43 +320,10 @@ message GetFuzzyPathsResponse {
   bool has_more = 2;
 }
 
-message GetLocalDevInfoRequest {
-}
-
-message GetLocalDevInfoResponse {
-  string repo_uuid = 1;
-  string git_forge_root_dir = 2;
-}
-
-message GetPullRequestDiffRequest {
-  string repo_uuid = 1;
-  string head_commit_sha = 2;
-  string base_commit_sha = 3;
-  optional bool include_patches = 4;
-  optional uint32 page_size = 5;
-  optional string page_cursor = 6;
-  optional bool include_file_stats = 7;
-  optional bool include_generated = 8;
-}
-
-message GetRepoContentDetailsRequest {
-  string repo_uuid = 1;
-  PH_git_forge_v1_PathIdentifier path_identifier = 2;
-}
-
 message GetRepoContentDetailsResponse {
   optional PH_git_forge_v1_RepoContentDetails details = 1;
   PH_git_forge_v1_PathIdentifier path_identifier = 2;
   string resolved_commit_sha = 3;
-}
-
-message GetRepoContentRequest {
-  oneof id {
-    PH_git_forge_v1_PathIdentifier path_identifier = 2;
-    string ref_and_path = 3;
-  }
-  string repo_uuid = 1;
-  optional uint64 max_file_size = 4;
 }
 
 message GetRepoContentResponse {
@@ -567,29 +335,12 @@ message GetRepoContentResponse {
   string resolved_commit_sha = 4;
 }
 
-message GetTagRequest {
-  string repo_uuid = 1;
-  string tag_sha = 2;
-}
-
 message GetTagResponse {
   PH_git_forge_v1_Tag tag = 1;
 }
 
-message GetTreeBlameRequest {
-  string repo_uuid = 1;
-  string start_commit_sha = 2;
-  string path = 3;
-}
-
 message GetTreeBlameResponse {
   repeated PH_git_forge_v1_TreeEntryBlame entries = 1;
-}
-
-message GetTreeRequest {
-  string repo_uuid = 1;
-  string tree_sha = 2;
-  bool recursive = 3;
 }
 
 message GetTreeResponse {
@@ -608,14 +359,7 @@ message GrepMatch {
 message GrepRepoChunk {
   repeated PH_git_forge_v1_GrepMatch matches = 1;
   bool limit_hit = 2;
-}
-
-message GrepRepoRequest {
-  string repo_uuid = 1;
-  string revision = 2;
-  string query = 3;
-  PH_git_forge_v1_GrepSearchOptions options = 4;
-  uint32 max_results = 5;
+  PH_git_forge_v1_GrepUnsearchedReport unsearched = 3;
 }
 
 message GrepSearchOptions {
@@ -635,13 +379,17 @@ message GrepSubmatch {
   uint32 end = 2;
 }
 
-message ListCommitsInRangeRequest {
-  string repo_uuid = 1;
-  string base_revision = 2;
-  string head_revision = 3;
-  optional int32 max_commits = 4;
-  bool oldest_first = 5;
-  PH_git_forge_v1_ListCommitsSort sort = 6;
+message GrepUnsearchedReport {
+  repeated string paths = 1;
+  bool truncated = 2;
+  string commit_sha = 3;
+}
+
+message LfsInfo {
+  string oid = 1;
+  uint64 size = 2;
+  bool resolved = 3;
+  PH_git_forge_v1_LfsUnresolvedReason unresolved_reason = 4;
 }
 
 message ListCommitsInRangeResponse {
@@ -652,26 +400,11 @@ message ListCommitsInRangeResponse {
   bool truncated = 5;
 }
 
-message ListCommitsRequest {
-  string repo_uuid = 1;
-  string revision = 2;
-  int32 page = 3;
-  int32 per_page = 4;
-  PH_git_forge_v1_ListCommitsSort sort = 5;
-}
-
 message ListCommitsResponse {
   repeated PH_git_forge_v1_Commit commits = 1;
   optional int32 next_page = 2;
-}
-
-message ListRefsRequest {
-  string repo_uuid = 1;
-  PH_git_forge_v1_ListRefsFilter filter = 2;
-  bool names_only = 3;
-  string prefix = 4;
-  optional uint32 limit = 5;
-  optional string page_token = 7;
+  optional uint32 next_scan_offset = 3;
+  string resolved_commit_sha = 4;
 }
 
 message ListRefsResponse {
@@ -680,24 +413,14 @@ message ListRefsResponse {
   optional string next_page_token = 5;
 }
 
-message ListTreePathsRequest {
-  string repo_uuid = 1;
-  string revision = 2;
-  repeated string includes = 3;
-  repeated string excludes = 4;
-  uint32 limit = 5;
-}
-
 message ListTreePathsResponse {
   repeated string paths = 1;
   bool has_more = 2;
 }
 
-message NotifyRepoPushedRequest {
-  string repo_uuid = 1;
-}
-
-message NotifyRepoPushedResponse {
+message LookupCommitsResponse {
+  repeated PH_git_forge_v1_Commit commits = 1;
+  bool truncated = 2;
 }
 
 message PathIdentifier {
@@ -705,63 +428,9 @@ message PathIdentifier {
   string path = 2;
 }
 
-message PrepareChangeMergeRequest {
-  string repo_uuid = 1;
-  string base_ref = 2;
-  string head_ref = 3;
-  uint64 change_number = 4;
-  optional string expected_base_sha = 5;
-  optional string expected_head_sha = 6;
-  PH_git_forge_v1_MergeMode mode = 7;
-}
-
-message PrepareChangeMergeResponse {
-  bool mergeable = 1;
-  optional string merged_tree_sha = 2;
-  optional string change_merge_ref = 3;
-  optional string dummy_commit_sha = 4;
-}
-
 message PullRequestDiffChunk {
   optional PH_git_forge_v1_DiffHeader header = 1;
   repeated PH_git_forge_v1_DiffEntry entries = 3;
-}
-
-message RebaseStackBranch {
-  string head_ref = 1;
-  string expected_old_oid = 2;
-  optional string replay_base_oid = 3;
-}
-
-message RebaseStackBranchUpdate {
-  string head_ref = 1;
-  string old_oid = 2;
-  string new_oid = 3;
-}
-
-message RebaseStackConflict {
-  string conflicted_head_ref = 1;
-  repeated string conflicted_paths = 2;
-}
-
-message RebaseStackRequest {
-  string repo_uuid = 1;
-  string onto_ref = 2;
-  optional string expected_onto_oid = 3;
-  repeated PH_git_forge_v1_RebaseStackBranch branches = 4;
-  bool dry_run = 5;
-}
-
-message RebaseStackResponse {
-  oneof result {
-    PH_git_forge_v1_RebaseStackSuccess success = 1;
-    PH_git_forge_v1_RebaseStackConflict conflict = 2;
-  }
-}
-
-message RebaseStackSuccess {
-  string wal_entry_key = 1;
-  repeated PH_git_forge_v1_RebaseStackBranchUpdate updates = 2;
 }
 
 message RefInfo {
@@ -776,6 +445,7 @@ message RepoContentDetails {
   optional uint64 size = 2;
   bool is_binary = 3;
   bool too_large_to_introspect = 4;
+  string sha = 5;
 }
 
 message RepoContentEntry {
@@ -786,21 +456,9 @@ message RepoContentEntry {
   optional uint64 size = 5;
 }
 
-message ResolveRefPathRequest {
-  string repo_uuid = 1;
-  string ref_path = 2;
-}
-
 message ResolveRefPathResponse {
   PH_git_forge_v1_PathIdentifier path_identifier = 1;
   string resolved_commit_sha = 2;
-}
-
-message SearchRefsRequest {
-  string repo_uuid = 1;
-  PH_git_forge_v1_ListRefsFilter filter = 2;
-  string query = 3;
-  optional uint32 limit = 4;
 }
 
 message SearchRefsResponse {
@@ -814,6 +472,7 @@ message ShortCommit {
   string author_name = 3;
   string author_email = 4;
   int64 timestamp = 5;
+  int64 committer_timestamp = 6;
 }
 
 message Signature {
@@ -852,22 +511,26 @@ message TreeEntryBlame {
 }
 
 // ============================
-// Placeholder types (0 direct + 0 recursive-shell + 47 opaque)
+// Placeholder types (0 direct + 0 recursive-shell + 41 opaque)
 // ============================
-
-message PH_git_forge_v1_BatchGetCommitMetadataResult {} // opaque placeholder for git_forge.v1.BatchGetCommitMetadataResult
 
 message PH_git_forge_v1_BatchRepoContentResult {} // opaque placeholder for git_forge.v1.BatchRepoContentResult
 
 message PH_git_forge_v1_BlameLineRange {} // opaque placeholder for git_forge.v1.BlameLineRange
 
-message PH_git_forge_v1_BlobOidResult {} // opaque placeholder for git_forge.v1.BlobOidResult
-
-message PH_git_forge_v1_BranchDeletion {} // opaque placeholder for git_forge.v1.BranchDeletion
+message PH_git_forge_v1_CanMergeCacheOnlyOutcome {} // opaque placeholder for git_forge.v1.CanMergeCacheOnlyOutcome
 
 message PH_git_forge_v1_ChangeKind {} // opaque placeholder for git_forge.v1.ChangeKind
 
 message PH_git_forge_v1_Commit {} // opaque placeholder for git_forge.v1.Commit
+
+message PH_git_forge_v1_CommitActivityContributor {} // opaque placeholder for git_forge.v1.CommitActivityContributor
+
+message PH_git_forge_v1_CommitActivityDay {} // opaque placeholder for git_forge.v1.CommitActivityDay
+
+message PH_git_forge_v1_CommitActivityLineStats {} // opaque placeholder for git_forge.v1.CommitActivityLineStats
+
+message PH_git_forge_v1_CommitActivityWeek {} // opaque placeholder for git_forge.v1.CommitActivityWeek
 
 message PH_git_forge_v1_CommitDiff2Entry {} // opaque placeholder for git_forge.v1.CommitDiff2Entry
 
@@ -881,17 +544,9 @@ message PH_git_forge_v1_CommitFileDelete {} // opaque placeholder for git_forge.
 
 message PH_git_forge_v1_CommitFileMode {} // opaque placeholder for git_forge.v1.CommitFileMode
 
-message PH_git_forge_v1_CommitFileOperation {} // opaque placeholder for git_forge.v1.CommitFileOperation
-
 message PH_git_forge_v1_CommitFileUpsert {} // opaque placeholder for git_forge.v1.CommitFileUpsert
 
-message PH_git_forge_v1_CommitMetadata {} // opaque placeholder for git_forge.v1.CommitMetadata
-
 message PH_git_forge_v1_CompareCommitsStatus {} // opaque placeholder for git_forge.v1.CompareCommitsStatus
-
-message PH_git_forge_v1_CreateRevertBranchConflict {} // opaque placeholder for git_forge.v1.CreateRevertBranchConflict
-
-message PH_git_forge_v1_CreateRevertBranchSuccess {} // opaque placeholder for git_forge.v1.CreateRevertBranchSuccess
 
 message PH_git_forge_v1_DiffEntry {} // opaque placeholder for git_forge.v1.DiffEntry
 
@@ -911,25 +566,17 @@ message PH_git_forge_v1_GrepLineKind {} // opaque placeholder for git_forge.v1.G
 
 message PH_git_forge_v1_GrepMatch {} // opaque placeholder for git_forge.v1.GrepMatch
 
-message PH_git_forge_v1_GrepSearchOptions {} // opaque placeholder for git_forge.v1.GrepSearchOptions
-
 message PH_git_forge_v1_GrepSubmatch {} // opaque placeholder for git_forge.v1.GrepSubmatch
 
-message PH_git_forge_v1_ListCommitsSort {} // opaque placeholder for git_forge.v1.ListCommitsSort
+message PH_git_forge_v1_GrepUnsearchedReport {} // opaque placeholder for git_forge.v1.GrepUnsearchedReport
 
-message PH_git_forge_v1_ListRefsFilter {} // opaque placeholder for git_forge.v1.ListRefsFilter
+message PH_git_forge_v1_LfsInfo {} // opaque placeholder for git_forge.v1.LfsInfo
 
-message PH_git_forge_v1_MergeMode {} // opaque placeholder for git_forge.v1.MergeMode
+message PH_git_forge_v1_LfsUnresolvedReason {} // opaque placeholder for git_forge.v1.LfsUnresolvedReason
+
+message PH_git_forge_v1_MergeRenameMode {} // opaque placeholder for git_forge.v1.MergeRenameMode
 
 message PH_git_forge_v1_PathIdentifier {} // opaque placeholder for git_forge.v1.PathIdentifier
-
-message PH_git_forge_v1_RebaseStackBranch {} // opaque placeholder for git_forge.v1.RebaseStackBranch
-
-message PH_git_forge_v1_RebaseStackBranchUpdate {} // opaque placeholder for git_forge.v1.RebaseStackBranchUpdate
-
-message PH_git_forge_v1_RebaseStackConflict {} // opaque placeholder for git_forge.v1.RebaseStackConflict
-
-message PH_git_forge_v1_RebaseStackSuccess {} // opaque placeholder for git_forge.v1.RebaseStackSuccess
 
 message PH_git_forge_v1_RefInfo {} // opaque placeholder for git_forge.v1.RefInfo
 

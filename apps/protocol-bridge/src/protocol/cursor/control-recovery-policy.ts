@@ -38,6 +38,7 @@ export function getPendingToolRecoveryControlPolicy(
     case "execThrow":
     case "prewarm":
     case "streamClose":
+    case "llmGatewayCredentialRefreshResponse":
     case "other":
     case undefined:
       return { blocksContinuation: false }

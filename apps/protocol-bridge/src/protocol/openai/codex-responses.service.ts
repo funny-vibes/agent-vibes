@@ -4,6 +4,10 @@ import { PersistenceService } from "../../persistence"
 import { CodexService } from "../../llm/openai/codex.service"
 import { CodexApiError } from "../../llm/openai/codex-api-error"
 import {
+  buildDeterministicCodexPromptCacheKey,
+  normalizeCodexPromptCacheKey,
+} from "../../llm/openai/codex-prompt-cache-key"
+import {
   createCodexRootProviderIdentity,
   type CodexRootProviderIdentity,
 } from "../../llm/openai/codex-provider-identity"
@@ -104,7 +108,7 @@ export class CodexResponsesService {
     context.signal?.throwIfAborted()
     const model = this.modelRouter.resolveModel(req.model).model
     const ownerHash = createHash("sha256").update(context.owner).digest("hex")
-    let identity = createCodexRootProviderIdentity()
+    let identity: CodexRootProviderIdentity
     let input = normalizeInput(req.input)
     if (req.previous_response_id != null) {
       if (
@@ -145,6 +149,8 @@ export class CodexResponsesService {
         ...(JSON.parse(prior.output_json) as CodexInputItem[]),
         ...input,
       ]
+    } else {
+      identity = createResponsesIdentity(ownerHash, req.prompt_cache_key)
     }
     if (Buffer.byteLength(JSON.stringify(input)) > MAX_HISTORY_BYTES)
       throw new CodexApiError(
@@ -275,6 +281,23 @@ export class CodexResponsesService {
         )
     })
   }
+}
+
+function createResponsesIdentity(
+  ownerHash: string,
+  promptCacheKey: unknown
+): CodexRootProviderIdentity {
+  if (promptCacheKey == null) return createCodexRootProviderIdentity()
+  if (typeof promptCacheKey !== "string" || !promptCacheKey.trim())
+    throw new BadRequestException("prompt_cache_key must be a non-empty string")
+
+  const key = normalizeCodexPromptCacheKey(promptCacheKey)
+  const uuid = buildDeterministicCodexPromptCacheKey(
+    `responses:${ownerHash}:${key}`
+  )
+  // Native thread IDs require the v7 version nibble. Keep all 122 name-derived bits.
+  const threadId = uuid.slice(0, 14) + "7" + uuid.slice(15)
+  return { sessionId: threadId, threadId, threadSource: "user" }
 }
 
 function normalizeInput(

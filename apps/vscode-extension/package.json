@@ -5,7 +5,7 @@
   "description": "Unified AI Agent Gateway — Route Antigravity, Claude, and GPT backends through Cursor IDE and Claude Code CLI with protocol-native translation.",
   "version": "0.1.72",
   "agentVibes": {
-    "cursorVersion": "3.20.17"
+    "cursorVersion": "3.35.4"
   },
   "private": true,
   "license": "MIT",
@@ -130,6 +130,11 @@
         "category": "Agent Vibes"
       },
       {
+        "command": "agentVibes.syncKiroCLI",
+        "title": "Sync Kiro CLI Credentials",
+        "category": "Agent Vibes"
+      },
+      {
         "command": "agentVibes.startServer",
         "title": "Start Server",
         "category": "Agent Vibes",
@@ -163,12 +168,22 @@
       },
       {
         "command": "agentVibes.applyCursorBridgeEndpointPatch",
-        "title": "Apply Cursor Bridge Endpoint Patch",
+        "title": "Enable Cursor Direct Connection Patch",
+        "category": "Agent Vibes"
+      },
+      {
+        "command": "agentVibes.disableCursorBridgeEndpointPatch",
+        "title": "Disable Cursor Direct Connection Patch",
         "category": "Agent Vibes"
       },
       {
         "command": "agentVibes.applyCursorIdleKillerPatch",
-        "title": "Apply Cursor Idle Extension Host Patch",
+        "title": "Enable Cursor Idle Extension Host Killer Patch",
+        "category": "Agent Vibes"
+      },
+      {
+        "command": "agentVibes.disableCursorIdleKillerPatch",
+        "title": "Disable Cursor Idle Extension Host Killer Patch",
         "category": "Agent Vibes"
       },
       {
@@ -307,6 +322,11 @@
           ],
           "description": "How Agent Vibes connects Cursor IDE traffic to the local bridge"
         },
+        "agentVibes.idleExtensionHostKillerEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Keep the Cursor idle extension-host killer disabled so long Agent sessions are less likely to be interrupted. Turn off to restore Cursor's default idle behavior."
+        },
         "agentVibes.agentInputDockEnabled": {
           "type": "boolean",
           "default": true,
@@ -386,11 +406,6 @@
           "type": "string",
           "default": "",
           "description": "Credential presented to the MCP relay, and required of any MCP client calling in. Must match the relay's MCP_API_KEY."
-        },
-        "agentVibes.chatGptWeb.connectorId": {
-          "type": "string",
-          "default": "",
-          "description": "ChatGPT connector that carries Cursor's tools, e.g. asdk_app_… Required to use a web-gpt/<model> in Cursor; that route runs the turn on ChatGPT Web, where a connector is the only channel the model will call tools through."
         }
       }
     }
@@ -411,8 +426,8 @@
     "types": "tsc --noEmit",
     "package": "npm run prepare:pack && npx @vscode/vsce package --no-dependencies",
     "package:fast": "npm run prepare:pack:fast && npx @vscode/vsce package --no-dependencies",
-    "pack": "npm run package && cursor --install-extension agent-vibes-$npm_package_version.vsix --force && npm run restart:bridge",
-    "pack:fast": "npm run package:fast && cursor --install-extension agent-vibes-$npm_package_version.vsix --force && npm run restart:bridge",
+    "pack": "npm run package && node scripts/install-after-pack.mjs",
+    "pack:fast": "npm run package:fast && node scripts/install-after-pack.mjs",
     "clean": "node ../../scripts/rm-paths.js dist node_modules .turbo"
   },
   "dependencies": {

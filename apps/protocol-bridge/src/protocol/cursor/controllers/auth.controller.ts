@@ -1,5 +1,6 @@
-import { Body, Controller, Get, Logger, Post } from "@nestjs/common"
+import { Body, Controller, Get, Logger, Post, UseGuards } from "@nestjs/common"
 import { ConfigService } from "@nestjs/config"
+import { ApiOperation, ApiTags } from "@nestjs/swagger"
 import { createHash, randomUUID } from "crypto"
 import { AnthropicApiService } from "../../../llm/anthropic/anthropic-api.service"
 import {
@@ -8,6 +9,7 @@ import {
   getClaudeCliIntegrationStatus,
 } from "../../../llm/anthropic/cc-cli-integration"
 import { KiroService } from "../../../llm/aws/kiro.service"
+import { LoopbackOnlyGuard } from "../../../shared/loopback-access.guard"
 import { AntigravityIdeSyncService } from "../antigravity-ide-sync.service"
 import { CursorAuthService } from "../cursor-auth.service"
 
@@ -23,6 +25,7 @@ interface CursorIdentity {
   subscriptionStatus: string
 }
 
+@ApiTags("Local Integration & Cursor Auth")
 @Controller("api")
 export class AuthController {
   private readonly logger = new Logger(AuthController.name)
@@ -65,6 +68,7 @@ export class AuthController {
   }
 
   @Get("users/whoami")
+  @ApiOperation({ summary: "Get synthetic Cursor user profile" })
   whoami() {
     const identity = this.getCursorIdentity()
     return {
@@ -85,6 +89,7 @@ export class AuthController {
   }
 
   @Post("cursor/gain")
+  @ApiOperation({ summary: "Issue proxy Cursor gain token" })
   gain(@Body() body: CursorGainRequest) {
     const hasInputToken =
       typeof body.token === "string" && body.token.length > 0
@@ -101,6 +106,7 @@ export class AuthController {
   }
 
   @Post("cursor/gain-new")
+  @ApiOperation({ summary: "Issue proxy Cursor gain-new token" })
   gainNew(@Body() body: CursorGainRequest) {
     const hasInputToken =
       typeof body.token === "string" && body.token.length > 0
@@ -119,11 +125,16 @@ export class AuthController {
 
   // Cursor clients also check this endpoint in startup flow.
   @Get("auth/me")
+  @ApiOperation({ summary: "Get synthetic Cursor user profile (alias)" })
   me() {
     return this.whoami()
   }
 
   @Post("antigravity/sync-ide")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Sync Antigravity IDE credentials into local pool (loopback-only)",
+  })
   syncAntigravityIdeCredentials() {
     return {
       synced: true,
@@ -134,11 +145,32 @@ export class AuthController {
   // ── Kiro: one-click sync from local AWS SSO / Kiro IDE caches ──────────
 
   @Post("kiro/sync-local")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Sync Kiro IDE / AWS SSO local cache credentials (loopback-only)",
+  })
   async syncKiroFromLocalCaches() {
+    return this.syncKiroCredentials("ide")
+  }
+
+  @Post("kiro/sync-cli")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Sync Kiro CLI credentials into local pool (loopback-only)",
+  })
+  async syncKiroFromCli() {
+    return this.syncKiroCredentials("cli")
+  }
+
+  private async syncKiroCredentials(source: "ide" | "cli") {
     try {
-      const result = await this.kiroService.syncFromLocalCaches()
+      const result =
+        source === "cli"
+          ? await this.kiroService.syncFromCli()
+          : await this.kiroService.syncFromLocalCaches()
+      if (result.synced) await this.kiroService.refreshModelCatalog()
       this.logger.log(
-        `Kiro local sync: imported=${result.imported}, skipped=${result.skipped}, total=${result.accountCount}`
+        `Kiro ${source} sync: imported=${result.imported}, skipped=${result.skipped}, total=${result.accountCount}`
       )
       return result
     } catch (error) {
@@ -160,6 +192,10 @@ export class AuthController {
   // ── Kiro: AWS Builder ID OAuth device flow ─────────────────────────────
 
   @Post("kiro/login/start")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Start AWS Builder ID device OAuth flow for Kiro (loopback-only)",
+  })
   async startKiroBuilderIdLogin(
     @Body() body: { region?: string; proxyUrl?: string } = {}
   ) {
@@ -171,6 +207,10 @@ export class AuthController {
   }
 
   @Post("kiro/login/poll")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Poll AWS Builder ID device OAuth flow status (loopback-only)",
+  })
   async pollKiroBuilderIdLogin(
     @Body() body: { sessionId?: string; proxyUrl?: string } = {}
   ) {
@@ -184,6 +224,10 @@ export class AuthController {
   }
 
   @Post("kiro/login/cancel")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Cancel AWS Builder ID device OAuth session (loopback-only)",
+  })
   cancelKiroBuilderIdLogin(@Body() body: { sessionId?: string } = {}) {
     const sessionId = (body.sessionId || "").trim()
     return {
@@ -196,6 +240,11 @@ export class AuthController {
   // ── Kiro: force an existing pool account into local Kiro IDE ────────
 
   @Post("kiro/force-ide-login")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary:
+      "Write pool account credentials into local Kiro IDE (loopback-only)",
+  })
   async forceKiroIdeLogin(
     @Body()
     body: {
@@ -212,6 +261,11 @@ export class AuthController {
   }
 
   @Post("kiro/force-cli-login")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary:
+      "Write pool account credentials into local Kiro CLI (loopback-only)",
+  })
   async forceKiroCliLogin(
     @Body()
     body: {
@@ -230,7 +284,11 @@ export class AuthController {
   // ── Kiro: manual JSON paste fallback ───────────────────────────────────
 
   @Post("kiro/import")
-  importKiroFromJson(@Body() body: { raw?: string } = {}) {
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Import Kiro accounts from raw JSON payload (loopback-only)",
+  })
+  async importKiroFromJson(@Body() body: { raw?: string } = {}) {
     const raw = (body.raw || "").trim()
     if (!raw) {
       return {
@@ -242,7 +300,9 @@ export class AuthController {
       }
     }
     try {
-      return this.kiroService.importFromRawJson(raw)
+      const result = this.kiroService.importFromRawJson(raw)
+      if (result.imported > 0) await this.kiroService.refreshModelCatalog()
+      return result
     } catch (error) {
       const message =
         error instanceof Error ? error.message : "Kiro import failed"
@@ -259,11 +319,19 @@ export class AuthController {
   // ── Claude Code CLI: Anthropic OAuth + PKCE redirect flow ──────────────
 
   @Post("claude/login/start")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Start Anthropic OAuth PKCE login flow (loopback-only)",
+  })
   startClaudeOAuthLogin() {
     return this.anthropicApiService.startOAuthLogin()
   }
 
   @Post("claude/login/poll")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Poll Anthropic OAuth PKCE login status (loopback-only)",
+  })
   pollClaudeOAuthLogin(@Body() body: { sessionId?: string } = {}) {
     const sessionId = (body.sessionId || "").trim()
     if (!sessionId) {
@@ -276,6 +344,10 @@ export class AuthController {
   }
 
   @Post("claude/login/cancel")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Cancel Anthropic OAuth PKCE login session (loopback-only)",
+  })
   cancelClaudeOAuthLogin(@Body() body: { sessionId?: string } = {}) {
     const sessionId = (body.sessionId || "").trim()
     return {
@@ -288,6 +360,10 @@ export class AuthController {
   // ── Claude Code CLI: bridge integration (settings.json wiring) ─────────
 
   @Get("claude/integration/status")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Inspect local Claude Code CLI integration status (loopback-only)",
+  })
   getClaudeCliIntegrationStatus() {
     const bridgeApiKey = this.configService.get<string>("PROXY_API_KEY")
     return getClaudeCliIntegrationStatus(bridgeApiKey)
@@ -304,6 +380,10 @@ export class AuthController {
    * "no guard" instead of leaking a placeholder.
    */
   @Post("claude/integration/reveal-key")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Reveal runtime PROXY_API_KEY for local Dashboard (loopback-only)",
+  })
   revealBridgeApiKey() {
     const raw = this.configService.get<string>("PROXY_API_KEY")
     const trimmed = typeof raw === "string" ? raw.trim() : ""
@@ -324,6 +404,10 @@ export class AuthController {
    * paths and a small allow-list of methods.
    */
   @Post("claude/integration/probe")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary: "Probe a bridge-relative endpoint from localhost (loopback-only)",
+  })
   async probeBridgeEndpoint(
     @Body()
     body: {
@@ -454,6 +538,11 @@ export class AuthController {
   }
 
   @Post("claude/integration/connect")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary:
+      "Configure ~/.claude/settings.json to use this bridge (loopback-only)",
+  })
   connectClaudeCliToBridge(
     @Body()
     body: {
@@ -476,6 +565,11 @@ export class AuthController {
   }
 
   @Post("claude/integration/disconnect")
+  @UseGuards(LoopbackOnlyGuard)
+  @ApiOperation({
+    summary:
+      "Remove bridge wiring from ~/.claude/settings.json (loopback-only)",
+  })
   disconnectClaudeCliFromBridge() {
     return disconnectClaudeCli()
   }

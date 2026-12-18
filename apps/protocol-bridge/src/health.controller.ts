@@ -1,5 +1,14 @@
-import { Controller, Get, Logger, Post, Query } from "@nestjs/common"
-import { ApiOperation, ApiTags } from "@nestjs/swagger"
+import {
+  Controller,
+  Get,
+  Inject,
+  Logger,
+  Optional,
+  Post,
+  Query,
+  UseGuards,
+} from "@nestjs/common"
+import { ApiOperation, ApiSecurity, ApiTags } from "@nestjs/swagger"
 import { AnthropicApiService } from "./llm/anthropic/anthropic-api.service"
 import type { GoogleQuotaAccountSnapshot } from "./llm/google/process-pool.service"
 import { ProcessPoolService } from "./llm/google/process-pool.service"
@@ -13,8 +22,14 @@ import type {
   BackendPoolStatus,
   CodexRateLimitWindow,
 } from "./llm/shared/backend-pool-status"
-import { CursorConnectStreamService } from "./protocol/cursor/cursor-connect-stream.service"
-import { SessionLifecycleService } from "./protocol/cursor/session/session-lifecycle.service"
+import {
+  CURSOR_CONNECT_STREAM_TOKEN,
+  CURSOR_SESSION_LIFECYCLE_TOKEN,
+  type CursorConnectStreamHealthPort,
+  type CursorSessionLifecycleHealthPort,
+  resolveRuntimeBridgeMode,
+} from "./shared/bridge-mode"
+import { LoopbackOrApiKeyGuard } from "./shared/loopback-access.guard"
 import { UsageStatsService } from "./usage"
 
 type NativePoolStatusSummary = Pick<
@@ -69,16 +84,62 @@ export class HealthController {
     private readonly anthropicApiService: AnthropicApiService,
     private readonly kiroService: KiroService,
     private readonly usageStats: UsageStatsService,
-    private readonly chatSessions: SessionLifecycleService,
-    private readonly cursorStream: CursorConnectStreamService
+    @Optional()
+    @Inject(CURSOR_SESSION_LIFECYCLE_TOKEN)
+    private readonly chatSessions?: CursorSessionLifecycleHealthPort,
+    @Optional()
+    @Inject(CURSOR_CONNECT_STREAM_TOKEN)
+    private readonly cursorStream?: CursorConnectStreamHealthPort
   ) {}
 
-  /** Throttled reloadAccounts: executes at most once per 15 seconds */
+  private async reloadAllPools(): Promise<{
+    changes: Record<
+      "google" | "codex" | "openaiCompat" | "claudeApi" | "kiro",
+      number
+    >
+    errors: Partial<
+      Record<"google" | "codex" | "openaiCompat" | "claudeApi" | "kiro", string>
+    >
+  }> {
+    const changes = {
+      google: 0,
+      codex: 0,
+      openaiCompat: 0,
+      claudeApi: 0,
+      kiro: 0,
+    }
+    const errors: Partial<Record<keyof typeof changes, string>> = {}
+
+    const run = async (
+      name: keyof typeof changes,
+      fn: () => number | Promise<number>
+    ) => {
+      try {
+        changes[name] = await fn()
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error)
+        errors[name] = message
+        this.logger.warn(`Failed to reload ${name} accounts: ${message}`)
+      }
+    }
+
+    await Promise.all([
+      run("google", () => this.processPool.reloadAccounts()),
+      run("codex", () => this.codexService.reloadAccounts()),
+      run("openaiCompat", () => this.openaiCompatService.reloadAccounts()),
+      run("claudeApi", () => this.anthropicApiService.reloadAccounts()),
+      run("kiro", () => this.kiroService.reloadAccounts()),
+    ])
+
+    this.lastReloadAt = Date.now()
+    return { changes, errors }
+  }
+
+  /** Throttled reloadAccounts across all 5 pools: executes at most once per 15 seconds */
   private async throttledReload(): Promise<void> {
     const now = Date.now()
     if (now - this.lastReloadAt > this.RELOAD_THROTTLE_MS) {
-      await this.processPool.reloadAccounts()
-      this.lastReloadAt = now
+      await this.reloadAllPools()
     }
   }
 
@@ -87,6 +148,7 @@ export class HealthController {
   health() {
     return {
       status: "ok",
+      mode: resolveRuntimeBridgeMode(),
       timestamp: new Date().toISOString(),
     }
   }
@@ -99,6 +161,9 @@ export class HealthController {
   }
 
   @Get("pool/status")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get all backend pool statuses" })
   async getPoolStatus() {
     await this.throttledReload()
@@ -128,6 +193,9 @@ export class HealthController {
   }
 
   @Get("pool/status/native")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get redacted native process pool status" })
   async getNativePoolStatus() {
     await this.throttledReload()
@@ -135,6 +203,9 @@ export class HealthController {
   }
 
   @Get("quota/google")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get Google per-account quota snapshots" })
   async getGoogleQuotaStatus(
     @Query("model") model?: string,
@@ -231,7 +302,32 @@ export class HealthController {
     }
   }
 
+  @Post("pool/reload")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
+  @ApiOperation({
+    summary: "Hot-reload account configs from disk for all 5 backend pools",
+  })
+  async reloadPools() {
+    const { changes, errors } = await this.reloadAllPools()
+    const totalChanges = Object.values(changes).reduce(
+      (sum, count) => sum + count,
+      0
+    )
+    return {
+      timestamp: new Date().toISOString(),
+      ok: Object.keys(errors).length === 0,
+      totalChanges,
+      changes,
+      ...(Object.keys(errors).length > 0 ? { errors } : {}),
+    }
+  }
+
   @Post("pool/check")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Check Cloud Code availability via native process" })
   async checkAvailability() {
     const available = await this.processPool.checkAvailability()
@@ -242,23 +338,35 @@ export class HealthController {
   }
 
   @Get("usage/summary")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get persisted usage summary for tracked backends" })
   getUsageSummary() {
     return {
       ...this.usageStats.getSummary(),
-      runtimeSessions: this.chatSessions.getAnalyticsSummary(),
+      runtimeSessions: this.chatSessions
+        ? this.chatSessions.getAnalyticsSummary()
+        : null,
     }
   }
 
   @Get("usage/daily")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get daily token usage for heatmap calendar" })
   getDailyUsage() {
     return this.usageStats.getDailyUsage()
   }
 
   @Get("quota/kiro")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get Kiro per-account usage and subscription info" })
   async getKiroQuotaStatus() {
+    await this.throttledReload()
     const accounts = await this.kiroService.getQuotaSnapshots()
     return {
       timestamp: new Date().toISOString(),
@@ -268,8 +376,12 @@ export class HealthController {
   }
 
   @Get("quota/codex")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Get Codex per-account rate limit snapshots" })
   async getCodexQuotaStatus(@Query("force") force?: string) {
+    await this.throttledReload()
     const forceRefresh = force === "1" || force === "true"
 
     // Auto-probe accounts that don't have rate limit data yet, or refresh
@@ -405,8 +517,22 @@ export class HealthController {
   }
 
   @Post("maintenance/clear-cache")
+  @UseGuards(LoopbackOrApiKeyGuard)
+  @ApiSecurity("api-key")
+  @ApiSecurity("bearer")
   @ApiOperation({ summary: "Clear bridge-managed session cache and temp data" })
   clearCache() {
+    if (!this.cursorStream || !this.chatSessions) {
+      return {
+        timestamp: new Date().toISOString(),
+        ok: true,
+        mode: "gateway",
+        clearedLoadedSessions: 0,
+        clearedPersistedSessions: 0,
+        clearedToolResultDirs: 0,
+        warnings: [],
+      }
+    }
     const runtime = this.cursorStream.getRuntimeActivitySnapshot()
     if (!runtime.canRestartWithoutInterruptingRuns) {
       this.logger.warn(

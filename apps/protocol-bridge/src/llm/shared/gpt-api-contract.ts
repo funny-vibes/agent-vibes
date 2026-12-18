@@ -1,5 +1,5 @@
-export type GptProvider = "codex" | "chatgpt-web"
-export type GptHistoryPolicy = "disabled" | "delete_after_completion"
+export type GptProvider = "codex"
+export type GptHistoryPolicy = "disabled"
 
 export class GptRequestError extends Error {
   readonly statusCode = 400
@@ -15,23 +15,19 @@ export class GptRequestError extends Error {
 
 export function readGptProvider(value: unknown): GptProvider | undefined {
   if (value === undefined) return undefined
-  if (value === "codex" || value === "chatgpt-web") return value
-  throw new GptRequestError("provider must be codex or chatgpt-web", "provider")
+  if (value === "codex") return value
+  throw new GptRequestError("provider must be codex", "provider")
 }
 
 /** This policy concerns upstream history, not the Responses API's local store. */
-export function resolveGptHistoryPolicy(
-  body: { history_policy?: unknown; allow_temporary_history?: unknown },
-  needsSavedConversation: boolean
-): GptHistoryPolicy {
+export function resolveGptHistoryPolicy(body: {
+  history_policy?: unknown
+  allow_temporary_history?: unknown
+}): GptHistoryPolicy {
   const value = body.history_policy
-  if (
-    value !== undefined &&
-    value !== "disabled" &&
-    value !== "delete_after_completion"
-  ) {
+  if (value !== undefined && value !== "disabled") {
     throw new GptRequestError(
-      "history_policy must be disabled or delete_after_completion",
+      "history_policy must be disabled",
       "history_policy"
     )
   }
@@ -42,26 +38,11 @@ export function resolveGptHistoryPolicy(
       "allow_temporary_history"
     )
   }
-  if (
-    value !== undefined &&
-    legacy !== undefined &&
-    (value === "delete_after_completion") !== legacy
-  ) {
+  if (legacy === true) {
     throw new GptRequestError(
-      "history_policy conflicts with allow_temporary_history",
+      "This operation requires history_policy: disabled",
       "history_policy"
     )
   }
-  const policy =
-    value ?? (legacy === true ? "delete_after_completion" : "disabled")
-  const required = needsSavedConversation
-    ? "delete_after_completion"
-    : "disabled"
-  if (policy !== required) {
-    throw new GptRequestError(
-      `This operation requires history_policy: ${required}`,
-      "history_policy"
-    )
-  }
-  return policy
+  return "disabled"
 }

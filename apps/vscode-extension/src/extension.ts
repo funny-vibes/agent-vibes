@@ -98,162 +98,200 @@ export async function activate(
     }
   }
 
-  const maybeApplyCursorIdleKillerPatch = async (
+  const reconcileDesiredCursorPatches = async (
     promptForRestart = true
   ): Promise<boolean> => {
-    const status = cursorPatch.getIdleExtensionHostKillerStatus()
-    if (!status.fileExists || status.applied || !status.canApply) {
-      return false
+    let restartRequired = false
+    let restartMessage: string | null = null
+
+    const noteRestart = (required: boolean, message: string): void => {
+      if (!required) return
+      restartRequired = true
+      if (!restartMessage) restartMessage = message
     }
 
-    const result = cursorPatch.applyIdleExtensionHostKillerPatch()
-    if (!result.success) {
-      logger.warn(
-        `Cursor idle extension host protection could not be applied: ${result.errors.join("; ")}`
-      )
-      return false
-    }
-
-    logger.info("Cursor idle extension host protection applied by default")
-    const restartRequired = result.restartRequired === true
-    if (restartRequired && promptForRestart) {
-      await promptForCursorPatchRestart(t("patches.idleKillerApplied"))
-    }
-    return restartRequired
-  }
-
-  const maybeSyncAgentInputDockPatch = async (
-    promptForRestart = true
-  ): Promise<boolean> => {
-    const status = cursorPatch.getAgentInputDockPatchStatus()
-    if (!status.fileExists) return false
-
-    const enabled = config.agentInputDockEnabled
-    if (enabled && status.applied) return false
-    if (!enabled && !status.applied && !status.partial) return false
-    if (enabled && !status.canApply) return false
-
-    const result = enabled
-      ? cursorPatch.applyAgentInputDockPatch()
-      : cursorPatch.disableAgentInputDockPatch()
-    if (!result.success) {
-      logger.warn(
-        `Agent input dock could not be ${enabled ? "enabled" : "disabled"}: ${result.errors.join("; ")}`
-      )
-      return false
-    }
-
-    logger.info(
-      `Agent input dock ${enabled ? "enabled" : "disabled"} from extension settings`
-    )
-    const restartRequired = result.restartRequired === true
-    if (restartRequired && promptForRestart) {
-      await promptForCursorPatchRestart(
-        t(
-          enabled
-            ? "patches.agentInputDockApplied"
-            : "patches.agentInputDockDisabled"
+    // Direct connection desired state follows trafficMode.
+    const bridgeDesired = config.trafficMode === "cursorPatch"
+    const bridgeStatus = cursorPatch.getBridgeEndpointPatchStatus(config.port, {
+      force: true,
+    })
+    if (bridgeDesired) {
+      if (
+        bridgeStatus.fileExists &&
+        bridgeStatus.canApply &&
+        (!bridgeStatus.applied || bridgeStatus.requiresPortUpdate)
+      ) {
+        const result = cursorPatch.applyBridgeEndpointPatch(config.port)
+        if (!result.success) {
+          logger.warn(
+            `Cursor direct connection patch could not be applied: ${result.errors.join("; ")}`
+          )
+        } else {
+          const patchedStatus = cursorPatch.getBridgeEndpointPatchStatus(
+            config.port,
+            { force: true }
+          )
+          cursorPatchManager.recordBridgeEndpointPatchSuccess(patchedStatus)
+          logger.info(
+            "Cursor direct connection patch reconciled from traffic mode"
+          )
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.bridgeEndpointApplied")
+          )
+        }
+      } else if (bridgeStatus.applied && !bridgeStatus.requiresPortUpdate) {
+        cursorPatchManager.ensureBridgeEndpointPatchTracked(bridgeStatus)
+      }
+    } else if (bridgeStatus.fileExists) {
+      // Always attempt disable so residual CA / markers are cleared, but only
+      // prompt restart when disable actually changed something durable.
+      const result = cursorPatch.disableBridgeEndpointPatch()
+      if (!result.success) {
+        logger.warn(
+          `Cursor direct connection patch could not be disabled: ${result.errors.join("; ")}`
         )
-      )
-    }
-    return restartRequired
-  }
-
-  const maybeSyncWorkspaceControlPatch = async (
-    promptForRestart = true
-  ): Promise<boolean> => {
-    const status = cursorPatch.getWorkspaceControlPatchStatus()
-    if (!status.fileExists) return false
-
-    const enabled = config.workspaceControlEnabled
-    if (enabled && status.applied) return false
-    if (!enabled && !status.applied && !status.partial) return false
-    if (enabled && !status.canApply) return false
-
-    const result = enabled
-      ? cursorPatch.applyWorkspaceControlPatch()
-      : cursorPatch.disableWorkspaceControlPatch()
-    if (!result.success) {
-      logger.warn(
-        `Workspace control could not be ${enabled ? "enabled" : "disabled"}: ${result.errors.join("; ")}`
-      )
-      return false
+      } else {
+        cursorPatchManager.clearBridgeEndpointPatchRecord()
+        if (result.restartRequired === true) {
+          logger.info(
+            "Cursor direct connection patch disabled from traffic mode"
+          )
+          noteRestart(true, t("patches.bridgeEndpointDisabled"))
+        }
+      }
     }
 
-    logger.info(
-      `Workspace control ${enabled ? "enabled" : "disabled"} from extension settings`
-    )
-    const restartRequired = result.restartRequired === true
-    if (restartRequired && promptForRestart) {
-      await promptForCursorPatchRestart(
-        t(
-          enabled
-            ? "patches.workspaceControlApplied"
-            : "patches.workspaceControlDisabled"
-        )
-      )
-    }
-    return restartRequired
-  }
-
-  const maybeApplyCursorDirectPatch = async (
-    promptForRestart = true
-  ): Promise<boolean> => {
-    if (config.trafficMode !== "cursorPatch") return false
-
-    const status = cursorPatch.getBridgeEndpointPatchStatus(config.port)
-    if (!status.fileExists || !status.canApply) {
-      statusIndicator?.update(bridge?.state ?? "stopped")
-      return false
-    }
-    if (status.applied && !status.requiresPortUpdate) {
-      cursorPatchManager.ensureBridgeEndpointPatchTracked(status)
-      statusIndicator?.update(bridge?.state ?? "stopped")
-      return false
-    }
-
-    const result = cursorPatch.applyBridgeEndpointPatch(config.port)
-    if (!result.success) {
-      logger.warn(
-        `Cursor direct connection patch could not be applied: ${result.errors.join("; ")}`
-      )
-      statusIndicator?.update(bridge?.state ?? "stopped")
-      return false
+    // Agent input dock
+    const agentStatus = cursorPatch.getAgentInputDockPatchStatus({
+      force: true,
+    })
+    const agentDesired = config.agentInputDockEnabled
+    if (agentStatus.fileExists) {
+      if (agentDesired && !agentStatus.applied && agentStatus.canApply) {
+        const result = cursorPatch.applyAgentInputDockPatch()
+        if (!result.success) {
+          logger.warn(
+            `Agent input dock could not be enabled: ${result.errors.join("; ")}`
+          )
+        } else {
+          logger.info("Agent input dock enabled from extension settings")
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.agentInputDockApplied")
+          )
+        }
+      } else if (
+        !agentDesired &&
+        (agentStatus.applied || agentStatus.partial)
+      ) {
+        const result = cursorPatch.disableAgentInputDockPatch()
+        if (!result.success) {
+          logger.warn(
+            `Agent input dock could not be disabled: ${result.errors.join("; ")}`
+          )
+        } else {
+          logger.info("Agent input dock disabled from extension settings")
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.agentInputDockDisabled")
+          )
+        }
+      }
     }
 
-    const patchedStatus = cursorPatch.getBridgeEndpointPatchStatus(
-      config.port,
-      { force: true }
-    )
-    cursorPatchManager.recordBridgeEndpointPatchSuccess(patchedStatus)
+    // Workspace control
+    const workspaceStatus = cursorPatch.getWorkspaceControlPatchStatus({
+      force: true,
+    })
+    const workspaceDesired = config.workspaceControlEnabled
+    if (workspaceStatus.fileExists) {
+      if (
+        workspaceDesired &&
+        !workspaceStatus.applied &&
+        workspaceStatus.canApply
+      ) {
+        const result = cursorPatch.applyWorkspaceControlPatch()
+        if (!result.success) {
+          logger.warn(
+            `Workspace control could not be enabled: ${result.errors.join("; ")}`
+          )
+        } else {
+          logger.info("Workspace control enabled from extension settings")
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.workspaceControlApplied")
+          )
+        }
+      } else if (
+        !workspaceDesired &&
+        (workspaceStatus.applied || workspaceStatus.partial)
+      ) {
+        const result = cursorPatch.disableWorkspaceControlPatch()
+        if (!result.success) {
+          logger.warn(
+            `Workspace control could not be disabled: ${result.errors.join("; ")}`
+          )
+        } else {
+          logger.info("Workspace control disabled from extension settings")
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.workspaceControlDisabled")
+          )
+        }
+      }
+    }
 
-    logger.info("Cursor direct connection patch applied from traffic mode")
+    // Idle extension host killer
+    const idleStatus = cursorPatch.getIdleExtensionHostKillerStatus({
+      force: true,
+    })
+    const idleDesired = config.idleExtensionHostKillerEnabled
+    if (idleStatus.fileExists) {
+      if (idleDesired && !idleStatus.applied && idleStatus.canApply) {
+        const result = cursorPatch.applyIdleExtensionHostKillerPatch()
+        if (!result.success) {
+          logger.warn(
+            `Cursor idle extension host protection could not be applied: ${result.errors.join("; ")}`
+          )
+        } else {
+          logger.info(
+            "Cursor idle extension host protection reconciled from settings"
+          )
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.idleKillerApplied")
+          )
+        }
+      } else if (!idleDesired && idleStatus.applied) {
+        const result = cursorPatch.disableIdleExtensionHostKillerPatch()
+        if (!result.success) {
+          logger.warn(
+            `Cursor idle extension host protection could not be disabled: ${result.errors.join("; ")}`
+          )
+        } else {
+          logger.info(
+            "Cursor idle extension host protection disabled from settings"
+          )
+          noteRestart(
+            result.restartRequired === true,
+            t("patches.idleKillerDisabled")
+          )
+        }
+      }
+    }
+
     statusIndicator?.update(bridge?.state ?? "stopped")
 
-    const restartRequired = result.restartRequired === true
-    if (restartRequired && promptForRestart) {
-      await promptForCursorPatchRestart(t("patches.bridgeEndpointApplied"))
+    if (restartRequired && promptForRestart && restartMessage) {
+      await promptForCursorPatchRestart(restartMessage)
     }
     return restartRequired
   }
 
   const maybeApplyDefaultCursorPatches = async (): Promise<void> => {
     await new Promise<void>((resolve) => setTimeout(resolve, 0))
-
-    const directRestartRequired = await maybeApplyCursorDirectPatch(false)
-    const agentInputRestartRequired = await maybeSyncAgentInputDockPatch(false)
-    const workspaceControlRestartRequired =
-      await maybeSyncWorkspaceControlPatch(false)
-    const idleRestartRequired = await maybeApplyCursorIdleKillerPatch(false)
-    if (directRestartRequired) {
-      await promptForCursorPatchRestart(t("patches.bridgeEndpointApplied"))
-    } else if (agentInputRestartRequired) {
-      await promptForCursorPatchRestart(t("patches.agentInputDockApplied"))
-    } else if (workspaceControlRestartRequired) {
-      await promptForCursorPatchRestart(t("patches.workspaceControlApplied"))
-    } else if (idleRestartRequired) {
-      await promptForCursorPatchRestart(t("patches.idleKillerApplied"))
-    }
+    await reconcileDesiredCursorPatches(true)
   }
 
   const maybePromptForForwardingRepair = async (): Promise<void> => {
@@ -303,53 +341,32 @@ export async function activate(
       const trafficModeChanged = event.affectsConfiguration(
         "agentVibes.trafficMode"
       )
+      const idleKillerChanged = event.affectsConfiguration(
+        "agentVibes.idleExtensionHostKillerEnabled"
+      )
       const agentInputDockChanged = event.affectsConfiguration(
         "agentVibes.agentInputDockEnabled"
       )
       const workspaceControlChanged = event.affectsConfiguration(
         "agentVibes.workspaceControlEnabled"
       )
-      if (
-        !portChanged &&
-        !trafficModeChanged &&
-        !agentInputDockChanged &&
-        !workspaceControlChanged
-      )
-        return
+      const patchDesiredChanged =
+        trafficModeChanged ||
+        idleKillerChanged ||
+        agentInputDockChanged ||
+        workspaceControlChanged
 
-      if (
-        (agentInputDockChanged || workspaceControlChanged) &&
-        !portChanged &&
-        !trafficModeChanged
-      ) {
-        if (agentInputDockChanged) await maybeSyncAgentInputDockPatch()
-        if (workspaceControlChanged) await maybeSyncWorkspaceControlPatch()
-        return
-      }
+      if (!portChanged && !patchDesiredChanged) return
 
-      if (trafficModeChanged && !portChanged) {
-        await maybeApplyCursorDirectPatch()
-        if (agentInputDockChanged) {
-          await maybeSyncAgentInputDockPatch()
-        }
-        if (workspaceControlChanged) {
-          await maybeSyncWorkspaceControlPatch()
-        }
-        statusIndicator?.update(bridge?.state ?? "stopped")
+      if (!portChanged && patchDesiredChanged) {
+        await reconcileDesiredCursorPatches()
         return
       }
 
       const nextPort = config.port
       if (nextPort === currentPort) {
-        if (trafficModeChanged) {
-          await maybeApplyCursorDirectPatch()
-          statusIndicator?.update(bridge?.state ?? "stopped")
-        }
-        if (agentInputDockChanged) {
-          await maybeSyncAgentInputDockPatch()
-        }
-        if (workspaceControlChanged) {
-          await maybeSyncWorkspaceControlPatch()
+        if (patchDesiredChanged) {
+          await reconcileDesiredCursorPatches()
         }
         return
       }
@@ -387,11 +404,7 @@ export async function activate(
         return
       }
 
-      if (config.trafficMode === "cursorPatch") {
-        await maybeApplyCursorDirectPatch()
-      }
-      await maybeSyncAgentInputDockPatch()
-      await maybeSyncWorkspaceControlPatch()
+      await reconcileDesiredCursorPatches()
 
       if (
         config.trafficMode === "systemForwarding" &&

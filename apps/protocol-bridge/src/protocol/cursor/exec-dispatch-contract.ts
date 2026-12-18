@@ -11,7 +11,7 @@ export interface CursorExecIdMapping {
   /**
    * ExecServerMessage.exec_id when the client echoed it. Cursor always pairs
    * an ExecClientMessage to its server envelope through `numericId`; current
-   * clients omit exec_id on some result variants (including pi_ls_result).
+   * clients omit exec_id on some result variants.
    */
   execId?: string
   /** Cursor ToolCall / tool args identifier when the dispatch recorded one. */

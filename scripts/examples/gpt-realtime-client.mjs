@@ -1,9 +1,9 @@
-/** Browser client: signaling, native events, Web conversation binding and cleanup. */
+/** Browser client for Codex Realtime voice signaling and lifecycle cleanup. */
 export async function connectGptRealtime({
   baseUrl,
   token,
-  provider,
-  model = provider === "codex" ? "gpt-live-1-codex" : "gpt-realtime",
+  provider = "codex",
+  model = "gpt-live-1-codex",
   voice = "cove",
   historyPolicy = "disabled",
   stream,
@@ -12,13 +12,8 @@ export async function connectGptRealtime({
 }) {
   const base = new URL(baseUrl)
   const pc = new RTCPeerConnection()
-  const dc = pc.createDataChannel(
-    "oai-events",
-    provider === "chatgpt-web" ? { negotiated: true, id: 0 } : {}
-  )
+  const dc = pc.createDataChannel("oai-events")
   let location
-  let conversationId
-  let binding = Promise.resolve()
   let closing
   let closed = false
   let resolveReady, rejectReady
@@ -47,10 +42,6 @@ export async function connectGptRealtime({
     rejectReady(new Error("Call closed before readiness"))
     closing = (async () => {
       if (!location) return
-      await binding.catch(async (error) => {
-        if (!conversationId) throw error
-        await request(location, "PATCH", { conversation_id: conversationId })
-      })
       return (await request(location, "DELETE")).json()
     })().finally(() => {
       closing = undefined
@@ -80,33 +71,14 @@ export async function connectGptRealtime({
     let message
     try {
       message = JSON.parse(event.data)
-      if (provider === "chatgpt-web" && message.type === "data_message") {
-        message = JSON.parse(message.data)
-      }
     } catch (error) {
       onEvent({ type: "protocol.error", error })
       return
     }
     if (message.type === "error")
       rejectReady(new Error(message.error?.message ?? "Voice session failed"))
-    const payload = message.payload ?? message
-    if (
-      provider === "chatgpt-web" &&
-      ["startup_telemetry", "conversation_update"].includes(message.type) &&
-      payload.conversation_id &&
-      !conversationId
-    ) {
-      conversationId = payload.conversation_id
-      binding = binding.then(async () => {
-        await request(location, "PATCH", { conversation_id: conversationId })
-      })
-      binding.catch((error) => onEvent({ type: "binding.error", error }))
-    }
-    if (
-      message.type === "session.started" ||
-      (message.type === "startup_telemetry" && payload.success === true)
-    ) {
-      binding.then(() => resolveReady(), rejectReady)
+    if (message.type === "session.started") {
+      resolveReady()
     }
     onEvent(message)
   }

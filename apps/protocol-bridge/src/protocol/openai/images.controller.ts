@@ -32,7 +32,7 @@ import { RequiredApiKeyGuard } from "../../shared/required-api-key.guard"
 import { ImageJobStore, snapshotImageJob } from "./image-job-store"
 
 const MAX_PROMPT_LENGTH = 4_000
-const PROVIDERS = new Set(["codex", "gemini", "chatgpt-web"])
+const PROVIDERS = new Set(["codex", "gemini"])
 const OUTPUT_FORMATS = new Set(["png", "jpeg", "webp"])
 const REFERENCE_MIME_TYPES = new Set([
   "image/png",
@@ -54,7 +54,6 @@ function invalid(message: string, param: string): HttpException {
 interface ParsedImageRequest {
   prompt: string
   provider?: ImageGenerationProvider
-  allowTemporaryHistory?: boolean
   historyPolicy: GptHistoryPolicy
   model?: string
   outputFormat: string
@@ -128,21 +127,17 @@ function parseImageRequest(body: unknown): ParsedImageRequest {
     request.provider !== undefined &&
     (typeof request.provider !== "string" || !PROVIDERS.has(request.provider))
   ) {
-    throw invalid("provider must be codex, gemini or chatgpt-web", "provider")
+    throw invalid("provider must be codex or gemini", "provider")
   }
   let historyPolicy: GptHistoryPolicy
   try {
-    historyPolicy = resolveGptHistoryPolicy(
-      request,
-      request.provider === "chatgpt-web"
-    )
+    historyPolicy = resolveGptHistoryPolicy(request)
   } catch (error) {
     const rendered = renderOpenAiError(error)
     throw new HttpException(rendered.body, rendered.status)
   }
   const expectsPng =
     request.provider === "codex" ||
-    request.provider === "chatgpt-web" ||
     (request.provider === undefined &&
       !(
         typeof request.model === "string" &&
@@ -152,11 +147,6 @@ function parseImageRequest(body: unknown): ParsedImageRequest {
     throw invalid(
       "This provider returns PNG; output_format must be png",
       "output_format"
-    )
-  if (request.provider === "chatgpt-web" && background && background !== "auto")
-    throw invalid(
-      "ChatGPT Web images support only background: auto",
-      "background"
     )
   if (request.provider === "gemini" && background === "transparent")
     throw invalid(
@@ -168,9 +158,6 @@ function parseImageRequest(body: unknown): ParsedImageRequest {
     historyPolicy,
     ...(request.provider
       ? { provider: request.provider as ImageGenerationProvider }
-      : {}),
-    ...(request.allow_temporary_history === true
-      ? { allowTemporaryHistory: true }
       : {}),
     ...(typeof request.model === "string" && request.model.trim()
       ? { model: request.model.trim() }
@@ -274,6 +261,7 @@ function toGatewayError(error: unknown, reply?: FastifyReply): HttpException {
 @Controller("v1/images")
 @UseGuards(RequiredApiKeyGuard)
 @ApiSecurity("api-key")
+@ApiSecurity("bearer")
 export class ImagesController {
   constructor(
     private readonly images: ImageGenerationService,

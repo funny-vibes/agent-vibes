@@ -5,6 +5,7 @@ export type BackendAccountStateNamespace =
   | "openai-compat"
   | "codex"
   | "kiro"
+  | "google"
 
 export interface PersistedBackendAccountModelState {
   model: string

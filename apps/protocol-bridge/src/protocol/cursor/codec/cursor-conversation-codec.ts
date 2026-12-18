@@ -4,6 +4,7 @@ import {
   type DescMessage,
   type MessageShape,
 } from "@bufbuild/protobuf"
+import { BinaryReader, WireType } from "@bufbuild/protobuf/wire"
 import * as zlib from "zlib"
 
 import {
@@ -18,7 +19,6 @@ import {
   InterruptedPendingToolCallResolutionSchema,
   InterruptedPendingToolCallResolutionsSchema,
   ShellCommandSchema,
-  ShellOutputSchema,
   type AgentClientMessage,
   type AgentRunRequest,
   type ConversationHistory,
@@ -250,6 +250,7 @@ export interface CursorRequestWireState {
   execClientMessageBytes?: Uint8Array
   conversationState?: CursorConversationStateProjection
   userMessageActionHistory: CursorConversationEntry[]
+  userMessageActionTrailingHistory: CursorConversationEntry[]
 }
 
 /**
@@ -867,7 +868,7 @@ export function decodeCursorConversationState(
       }
 
       const outputReference = resolveReference(shellTurn.shellOutput, resolver)
-      const output = decodeKnownReference(ShellOutputSchema, outputReference)
+      const output = decodeLegacyShellOutputReference(outputReference)
       if (output) {
         entries.push({
           source: "conversation_state",
@@ -1155,5 +1156,47 @@ export function createCursorRequestWireState(
       userMessageAction?.conversationHistory ??
         runUserMessageAction?.conversationHistory
     ),
+    userMessageActionTrailingHistory: decodeCursorConversationHistory(
+      userMessageAction?.trailingConversationHistory ??
+        runUserMessageAction?.trailingConversationHistory
+    ),
+  }
+}
+
+interface LegacyShellOutput {
+  stdout: string
+  stderr: string
+  exitCode: number
+}
+
+/**
+ * Cursor 3.34 retired `agent.v1.ShellOutput` from its proto bundle, but older
+ * persisted conversation blobs still carry wire-encoded shell outputs
+ * (`1: string stdout`, `2: string stderr`, `3: int32 exit_code`).
+ */
+function decodeLegacyShellOutputReference(
+  reference: CursorProtocolReference
+): LegacyShellOutput | undefined {
+  if (reference.resolvedBytes.length === 0) return undefined
+  try {
+    const reader = new BinaryReader(reference.resolvedBytes)
+    let stdout = ""
+    let stderr = ""
+    let exitCode = 0
+    while (reader.pos < reader.len) {
+      const [fieldNo, wireType] = reader.tag()
+      if (fieldNo === 1 && wireType === WireType.LengthDelimited) {
+        stdout = reader.string()
+      } else if (fieldNo === 2 && wireType === WireType.LengthDelimited) {
+        stderr = reader.string()
+      } else if (fieldNo === 3 && wireType === WireType.Varint) {
+        exitCode = reader.int32()
+      } else {
+        reader.skip(wireType)
+      }
+    }
+    return { stdout, stderr, exitCode }
+  } catch {
+    return undefined
   }
 }

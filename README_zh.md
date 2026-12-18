@@ -150,7 +150,7 @@ Agent Vibes 是面向 Cursor 的扩展与本地桥接服务，用于连接 Antig
 Cursor 客户端侧使用 free 账号即可，不需要开通 Cursor 付费订阅。
 
 从 [GitHub Releases](https://github.com/funny-vibes/agent-vibes/releases) 一键下载并安装：
-兼容 Cursor 版本：`3.20.17`。
+兼容 Cursor 版本：`3.35.4`。
 
 #### macOS Apple Silicon
 
@@ -474,7 +474,7 @@ agent-vibes sync --codex
 行为：
 
 - `authMethod`：`"idc"`（Builder ID / IdC，需要 `clientId` + `clientSecret`）或 `"social"`（GitHub / Google）。
-- AWS 不返回 Anthropic 格式的 cache token 计数，Bridge 在客户端模拟 `cache_read_input_tokens` / `cache_creation_input_tokens`。
+- Kiro 当前未返回缓存读写 token 明细；Bridge 不模拟缓存计数，同一会话、同一模型优先复用可用账号。
 - 刷新后的 token 会写回 `~/.agent-vibes/data/kiro-accounts.json`，后台每 15 分钟自动刷新一次。
 
 ## SSH 远程开发
@@ -683,26 +683,26 @@ agent-vibes/
 
 ## API 端点
 
-本地桥接服务默认端口为 `2026`。
+本地桥接服务默认端口为 `2026`（源码运行模式下可在 `/docs` 查看 Swagger UI）。设置 `BRIDGE_MODE=gateway` 可启用纯 API 网关模式（剥离 Cursor 协议路由）。
 
-| 路径                                 | 方法                 | 用途                             |
-| ------------------------------------ | -------------------- | -------------------------------- |
-| `/agent.v1.AgentService/Run`         | POST                 | Cursor Agent 对话与工具调用      |
-| `/v1/messages`                       | POST                 | Claude Code / Anthropic 兼容对话 |
-| `/v1/messages/count_tokens`          | POST                 | 请求 token 计数                  |
-| `/v1/chat/completions`               | POST                 | OpenAI Chat 兼容对话             |
-| `/v1/responses`                      | POST                 | OpenAI Responses 兼容对话        |
-| `/v1/web-gpt/chat/completions`       | POST                 | GPT Web 对话                     |
-| `/v1/web-gpt/responses`              | POST                 | GPT Web Responses                |
-| `/v1/images/generations`             | POST                 | 图片生成                         |
-| `/v1/images/edits`                   | POST                 | 参考图编辑                       |
-| `/v1/images/jobs/{id}`               | GET                  | 图片任务状态与结果               |
-| `/v1/realtime/calls`                 | POST                 | 创建语音连接                     |
-| `/v1/realtime/calls/{id}`            | GET / PATCH / DELETE | 语音会话查询、关联与清理         |
-| `/v1/realtime/files/{fileId}`        | GET                  | 获取 Web 语音生成的文件          |
-| `/v1/models`、`/v1/anthropic/models` | GET                  | 模型列表                         |
-| `/v1/web-gpt/models`                 | GET                  | GPT Web 模型列表                 |
-| `/health`                            | GET                  | 服务健康检查                     |
+<!-- markdownlint-disable MD060 -->
+
+| 协议 / 领域   | 路径                                                                                       | 方法                      | 鉴权边界                                            | 用途                                                                   |
+| ------------- | ------------------------------------------------------------------------------------------ | ------------------------- | --------------------------------------------------- | ---------------------------------------------------------------------- |
+| Cursor IDE    | `/agent.v1.AgentService/Run`（及 `agent.v1.*` / `aiserver.v1.*`）                          | POST                      | Cursor 客户端                                       | Cursor Agent 双向流、Diff Review、BugBot 及官方透传                    |
+| Anthropic     | `/v1/messages`、`/v1/messages/count_tokens`                                                | POST                      | `PROXY_API_KEY`（本机可选）                         | Claude Code / Anthropic 兼容对话与 token 计数                          |
+| OpenAI        | `/v1/chat/completions`、`/v1/responses`、`/v1/completions`                                 | POST                      | `PROXY_API_KEY`（本机可选）                         | OpenAI Chat、Responses 与 Legacy Completions                           |
+| 图像          | `/v1/images/generations`、`/v1/images/edits`、`/v1/images/jobs/{id}`                       | POST / GET                | `PROXY_API_KEY`（强制）                             | 同步/异步图片生成与多参考图编辑                                        |
+| 音频          | `/v1/audio/transcriptions`、`/v1/audio/speech`                                             | POST                      | `PROXY_API_KEY`（强制）                             | 文件音频转写（STT）与语音合成流（TTS）                                 |
+| Realtime 语音 | `/v1/realtime/calls`、`/v1/realtime/calls/{id}`                                            | POST / GET / DELETE       | `PROXY_API_KEY`（强制）                             | Codex WebRTC SDP 实时语音（`gpt-live*`）                               |
+| Google Gemini | `/v1beta/models`、`/v1[beta]/models/{model}:{method}`                                      | GET / POST                | `PROXY_API_KEY`（本机可选）                         | Gemini SDK `generateContent` / `streamGenerateContent` / `countTokens` |
+| MCP           | `/mcp`、`/mcp/{token}`、`WS /mcp/agent`                                                    | GET / POST / WS           | `MCP_API_KEY`（强制）                               | Streamable HTTP MCP 服务端与 WebSocket 编辑器反向中继                  |
+| 模型列表      | `/v1/models`、`/v1/anthropic/models`                                                       | GET                       | `PROXY_API_KEY`（本机可选）                         | 统一模型列表（携带 `x-goog-api-key` 时自动适配 Google 格式）           |
+| 路由          | `/v1/routing/codex/availability`                                                           | GET                       | `PROXY_API_KEY`（强制）                             | Codex 纯缓存路由可用性查询                                             |
+| 健康与运维    | `/health`、`/pool/*`、`/quota/*`、`/usage/*`、`/maintenance/clear-cache`、`/api/context/*` | GET / POST / DELETE       | `/health` 公开；其余限回环或有效 `PROXY_API_KEY`    | 健康检查、账号池/配额/用量观测、缓存与会话上下文运维                   |
+| 本机控制面    | `/api/claude/*`、`/api/kiro/*`、`/api/antigravity/*`、`/api/agent-input/*`                 | GET / POST / PUT / DELETE | 严格仅限直连 Loopback（`agent-input` 另需控制令牌） | 本机 IDE/CLI 凭据同步、OAuth 登录、工作区与分支控制                    |
+
+<!-- markdownlint-enable MD060 -->
 
 ## 技术栈
 

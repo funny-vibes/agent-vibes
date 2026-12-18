@@ -1,0 +1,81 @@
+syntax = "proto3";
+package scmapi.v0;
+
+import "aiserver/v1.proto";
+
+message BatchGetRepoInstallationsRequest {
+  string caller_service = 1;
+  repeated string repo_node_ids = 2;
+  repeated int64 candidate_installation_ids = 3;
+}
+
+message BatchGetRepoInstallationsResponse {
+  map<string, RepoInstallations> repos = 1;
+}
+
+message BatchGetRepoNamesRequest {
+  string caller_service = 1;
+  repeated string repo_node_ids = 2;
+  int64 installation_id = 3;
+}
+
+message BatchGetRepoNamesResponse {
+  map<string, RepoName> repos = 1;
+}
+
+message BatchGetReposArchivedRequest {
+  string caller_service = 1;
+  repeated string repo_node_ids = 2;
+  int64 installation_id = 3;
+}
+
+message BatchGetReposArchivedResponse {
+  map<string, bool> archived = 1;
+}
+
+message RepoInstallations {
+  string owner_login = 1;
+  string name = 2;
+  repeated int64 installation_ids = 3;
+}
+
+message RepoName {
+  string owner_login = 1;
+  string name = 2;
+}
+
+service ScmService {
+  rpc GetPullRequest (aiserver.v1.GetPullRequestRequest) returns (aiserver.v1.GetPullRequestResponse);
+  rpc GetPrAgentContext (aiserver.v1.GetPrAgentContextRequest) returns (aiserver.v1.GetPrAgentContextResponse);
+  rpc GetPullRequestStack (aiserver.v1.GetPullRequestStackRequest) returns (aiserver.v1.GetPullRequestStackResponse);
+  rpc BatchGetPullRequestStacks (aiserver.v1.BatchGetPullRequestStacksRequest) returns (aiserver.v1.BatchGetPullRequestStacksResponse);
+  rpc BatchGetPullRequests (aiserver.v1.BatchGetPullRequestsRequest) returns (aiserver.v1.BatchGetPullRequestsResponse);
+  rpc BatchGetPullRequestStatus (aiserver.v1.BatchGetPullRequestStatusRequest) returns (aiserver.v1.BatchGetPullRequestStatusResponse);
+  rpc BatchGetRepoNames (BatchGetRepoNamesRequest) returns (BatchGetRepoNamesResponse);
+  rpc BatchGetRepoInstallations (BatchGetRepoInstallationsRequest) returns (BatchGetRepoInstallationsResponse);
+  rpc BatchGetReposArchived (BatchGetReposArchivedRequest) returns (BatchGetReposArchivedResponse);
+  rpc GetPullRequestDiff (aiserver.v1.GetPullRequestDiffRequest) returns (aiserver.v1.GetPullRequestDiffResponse);
+  rpc StreamPullRequestDiff (aiserver.v1.GetPullRequestDiffRequest) returns (stream aiserver.v1.StreamPullRequestDiffResponse);
+  rpc GetPullRequestFileContents (aiserver.v1.GetPullRequestFileContentsRequest) returns (aiserver.v1.GetPullRequestFileContentsResponse);
+  rpc GetPullRequestChecks (aiserver.v1.GetPullRequestChecksRequest) returns (aiserver.v1.GetPullRequestChecksResponse);
+  rpc GetSCMPullRequestCommits (aiserver.v1.GetSCMPullRequestCommitsRequest) returns (aiserver.v1.GetSCMPullRequestCommitsResponse);
+  rpc GetSCMPullRequestTimelineEvents (aiserver.v1.GetSCMPullRequestTimelineEventsRequest) returns (aiserver.v1.GetSCMPullRequestTimelineEventsResponse);
+  rpc InternalGetPullRequest (aiserver.v1.GetPullRequestRequest) returns (aiserver.v1.GetPullRequestResponse);
+  rpc InternalGetPullRequestDiff (aiserver.v1.GetPullRequestDiffRequest) returns (aiserver.v1.GetPullRequestDiffResponse);
+  rpc InternalGetPullRequestChecks (aiserver.v1.GetPullRequestChecksRequest) returns (aiserver.v1.GetPullRequestChecksResponse);
+  rpc InternalGetSCMPullRequestCommits (aiserver.v1.GetSCMPullRequestCommitsRequest) returns (aiserver.v1.GetSCMPullRequestCommitsResponse);
+  rpc GetPullRequestCheckLogExcerpt (aiserver.v1.GetPullRequestCheckLogExcerptRequest) returns (aiserver.v1.GetPullRequestCheckLogExcerptResponse);
+  rpc GetBranchComparison (aiserver.v1.GetBranchComparisonRequest) returns (aiserver.v1.GetBranchComparisonResponse);
+  rpc GetPullRequestForBranch (aiserver.v1.SCMGetPullRequestForBranchRequest) returns (aiserver.v1.SCMGetPullRequestForBranchResponse);
+  rpc BatchGetPullRequestForBranch (aiserver.v1.SCMBatchGetPullRequestForBranchRequest) returns (aiserver.v1.SCMBatchGetPullRequestForBranchResponse);
+  rpc MergePullRequest (aiserver.v1.SCMMergePullRequestRequest) returns (aiserver.v1.SCMMergePullRequestResponse);
+  rpc UpdatePullRequestTitle (aiserver.v1.SCMUpdatePullRequestTitleRequest) returns (aiserver.v1.SCMUpdatePullRequestTitleResponse);
+  rpc MakePullRequestReady (aiserver.v1.SCMMakePullRequestReadyRequest) returns (aiserver.v1.SCMMakePullRequestReadyResponse);
+  rpc ClosePullRequest (aiserver.v1.SCMClosePullRequestRequest) returns (aiserver.v1.SCMClosePullRequestResponse);
+  rpc ReopenPullRequest (aiserver.v1.SCMReopenPullRequestRequest) returns (aiserver.v1.SCMReopenPullRequestResponse);
+  rpc EnablePullRequestAutoMerge (aiserver.v1.SCMEnablePullRequestAutoMergeRequest) returns (aiserver.v1.SCMEnablePullRequestAutoMergeResponse);
+  rpc DisablePullRequestAutoMerge (aiserver.v1.SCMDisablePullRequestAutoMergeRequest) returns (aiserver.v1.SCMDisablePullRequestAutoMergeResponse);
+  rpc RemovePullRequestFromMergeQueue (aiserver.v1.SCMRemovePullRequestFromMergeQueueRequest) returns (aiserver.v1.SCMRemovePullRequestFromMergeQueueResponse);
+  rpc GetPullRequestCodeowners (aiserver.v1.GetPullRequestCodeownersRequest) returns (aiserver.v1.GetPullRequestCodeownersResponse);
+  rpc StreamPullRequestUpdates (aiserver.v1.StreamPullRequestUpdatesRequest) returns (stream aiserver.v1.PullRequestUpdatedEvent);
+}

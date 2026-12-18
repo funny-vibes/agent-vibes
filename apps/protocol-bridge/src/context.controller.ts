@@ -8,14 +8,16 @@ import {
   Logger,
   Param,
   Post,
+  UseGuards,
 } from "@nestjs/common"
-import { ApiOperation, ApiTags } from "@nestjs/swagger"
+import { ApiOperation, ApiSecurity, ApiTags } from "@nestjs/swagger"
 import {
   ContextTelemetryService,
   requireExactDurableIdentifier,
 } from "./context"
 import { CursorConnectStreamService } from "./protocol/cursor/cursor-connect-stream.service"
 import { SessionLifecycleService } from "./protocol/cursor/session/session-lifecycle.service"
+import { LoopbackOrApiKeyGuard } from "./shared/loopback-access.guard"
 
 interface ManualCompactRequestBody {
   /** Cursor session id whose contextState we should compact. */
@@ -55,6 +57,9 @@ interface WorkingDirectoriesRequestBody {
  */
 @ApiTags("Context")
 @Controller("api/context")
+@UseGuards(LoopbackOrApiKeyGuard)
+@ApiSecurity("api-key")
+@ApiSecurity("bearer")
 export class ContextController {
   private readonly logger = new Logger(ContextController.name)
 

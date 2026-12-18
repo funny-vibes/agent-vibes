@@ -1,3 +1,4 @@
+import { GptRequestError } from "../../llm/shared/gpt-api-contract"
 /**
  * OpenAI Chat Completions / Completions → Anthropic CreateMessageDto.
  *
@@ -280,6 +281,42 @@ export function translateOpenAiChatToCreateMessage(
         : { type: "adaptive" }
     if (req.reasoning_effort !== "none")
       dto.output_config = { effort: req.reasoning_effort }
+  }
+
+  const format = req.response_format
+  if (format?.type === "json_schema") {
+    const spec = format.json_schema as
+      | { name?: unknown; schema?: unknown; strict?: unknown }
+      | undefined
+    if (
+      !spec ||
+      typeof spec.name !== "string" ||
+      !spec.name ||
+      !spec.schema ||
+      typeof spec.schema !== "object" ||
+      Array.isArray(spec.schema) ||
+      (spec.strict !== undefined && typeof spec.strict !== "boolean")
+    )
+      throw new GptRequestError(
+        "json_schema requires a name and an object schema",
+        "response_format"
+      )
+    dto.output_config = {
+      ...dto.output_config,
+      format: {
+        type: "json_schema",
+        name: spec.name,
+        schema: spec.schema,
+        strict: spec.strict ?? false,
+      },
+    }
+  } else if (format?.type === "json_object") {
+    dto.output_config = {
+      ...dto.output_config,
+      format: { type: "json_object" },
+    }
+  } else if (format && format.type !== "text") {
+    throw new GptRequestError("Unsupported response format", "response_format")
   }
 
   // service_tier ("fast", "priority", ...) is carried as-is; the backend

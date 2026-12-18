@@ -156,7 +156,7 @@ const KIRO_GLOBAL_CACHE_DIRS: string[] = (() => {
   }
 })()
 
-function parseExpiresMs(value: SsoTokenJson["expiresAt"]): number {
+export function parseExpiresMs(value: unknown): number {
   if (typeof value === "number" && Number.isFinite(value)) {
     // SSO cache stores absolute seconds; if the value clearly looks like ms,
     // accept it as-is.

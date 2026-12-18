@@ -135,13 +135,6 @@ export type CursorProjectionToolFamily =
   | "send_to_user"
   | "request_context"
   | "redacted_read"
-  | "pi_read"
-  | "pi_bash"
-  | "pi_edit"
-  | "pi_write"
-  | "pi_grep"
-  | "pi_find"
-  | "pi_ls"
   | "search_conversations"
   | "create_goal"
   | "update_goal"
@@ -397,13 +390,6 @@ const PROJECTION_FAMILY_BY_RUNTIME_NAME: Readonly<
   set_active_branch: "set_active_branch",
   request_context: "request_context",
   redacted_read: "redacted_read",
-  pi_read: "pi_read",
-  pi_bash: "pi_bash",
-  pi_edit: "pi_edit",
-  pi_write: "pi_write",
-  pi_grep: "pi_grep",
-  pi_find: "pi_find",
-  pi_ls: "pi_ls",
 })
 
 export function getCursorDeferredFamilyForDefinitionKey(

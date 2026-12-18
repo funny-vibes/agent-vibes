@@ -23,7 +23,6 @@ export type CursorToolCallFamily =
   | "scm_pr_cloud"
   | "reporting"
   | "grind"
-  | "pi"
   | "conversation"
   | "protocol_guard"
 
@@ -377,14 +376,6 @@ export const CURSOR_TOOL_CALL_CAPABILITIES: readonly CursorToolCallCapability[] 
       "serialization exists but no parent model-facing executor is advertised"
     ),
     capability(
-      "updatePrCodeTourToolCall",
-      "scm_pr_cloud",
-      "unsupported",
-      "unsupported",
-      ["update_pr_code_tour"],
-      "official case exists without a complete bridge handler"
-    ),
-    capability(
       "editPrLabelsToolCall",
       "scm_pr_cloud",
       "unsupported",
@@ -481,62 +472,6 @@ export const CURSOR_TOOL_CALL_CAPABILITIES: readonly CursorToolCallCapability[] 
       "wire case is retained but the bridge has no grind executor"
     ),
     capability(
-      "piReadToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_read"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
-      "piBashToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_bash"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
-      "piEditToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_edit"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
-      "piWriteToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_write"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
-      "piGrepToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_grep"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
-      "piFindToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_find"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
-      "piLsToolCall",
-      "pi",
-      "projection_only",
-      "not_model_callable",
-      ["pi_ls"],
-      "official PI ToolCall/Exec serializers exist but PI is not a parent provider tool"
-    ),
-    capability(
       "searchConversationsToolCall",
       "conversation",
       "implemented",
@@ -553,13 +488,22 @@ export const CURSOR_TOOL_CALL_CAPABILITIES: readonly CursorToolCallCapability[] 
       "guard/fallback projection for explicitly known tools without a dedicated oneof; never a capability claim"
     ),
     ...[
-      ["adoptToolCall", "adopt"],
       ["getAgentStatusToolCall", "get_agent_status"],
       ["sendToAgentToolCall", "send_to_agent"],
       ["readAgentTranscriptToolCall", "read_agent_transcript"],
       ["createAgentToolCall", "create_agent"],
       ["stopAgentToolCall", "stop_agent"],
-      ["getPrCodeTourToolCall", "get_pr_code_tour"],
+      ["getOriginPrCodeTourToolCall", "get_origin_pr_code_tour"],
+      ["updateOriginPrCodeTourToolCall", "update_origin_pr_code_tour"],
+      ["listTrackedTasksToolCall", "list_tracked_tasks"],
+      ["createTrackedTasksToolCall", "create_tracked_tasks"],
+      ["updateTrackedTasksToolCall", "update_tracked_tasks"],
+      ["deleteTrackedTasksToolCall", "delete_tracked_tasks"],
+      ["updateTrackedTaskStatusesToolCall", "update_tracked_task_statuses"],
+      ["updateTrackedTaskTagsToolCall", "update_tracked_task_tags"],
+      ["createProjectToolCall", "create_project"],
+      ["startProjectUpdatesToolCall", "start_project_updates"],
+      ["stopProjectUpdatesToolCall", "stop_project_updates"],
     ].map(([caseId, toolName]) =>
       capability(
         caseId!,
@@ -567,7 +511,26 @@ export const CURSOR_TOOL_CALL_CAPABILITIES: readonly CursorToolCallCapability[] 
         "unsupported",
         "unsupported",
         [toolName!],
-        "requires the official cloud agent/store or PR service; not exposed by the local Composer tool contract"
+        "requires the official Origin/cloud project or PR service; not exposed by the local Composer tool contract"
+      )
+    ),
+    ...(
+      [
+        ["writeCanvasToolCall", "write_canvas", "ide_interaction"],
+        ["readCanvasToolCall", "read_canvas", "ide_interaction"],
+        ["generateVideoToolCall", "generate_video", "network"],
+        ["xSearchToolCall", "x_search", "search"],
+        ["manageAccessToolCall", "manage_access", "scm_pr_cloud"],
+        ["executeToolCall", "execute", "shell"],
+      ] as const
+    ).map(([caseId, toolName, family]) =>
+      capability(
+        caseId,
+        family,
+        "unsupported",
+        "unsupported",
+        [toolName],
+        "requires a canvas, video, X, access-control, or sandboxed code-execution service; not exposed by the local Composer tool contract"
       )
     ),
   ])

@@ -153,7 +153,6 @@ function resolveConfig() {
   const verbatimOverrides = [
     ["agentVibes.mcp.relayUrl", "MCP_RELAY_URL"],
     ["agentVibes.mcp.apiKey", "MCP_API_KEY"],
-    ["agentVibes.chatGptWeb.connectorId", "CHATGPT_WEB_CONNECTOR_ID"],
     ["agentVibes.proxyApiKey", "PROXY_API_KEY"],
     ["agentVibes.responseLanguage", "AGENT_VIBES_FORCED_LANGUAGE"],
   ]
@@ -417,6 +416,62 @@ function isAlive(pid) {
   }
 }
 
+function processStartMs(pid) {
+  try {
+    const text = execFileSync("ps", ["-p", String(pid), "-o", "lstart="], {
+      encoding: "utf-8",
+      env: { ...process.env, LC_ALL: "C" },
+    }).trim()
+    const started = Date.parse(text)
+    return Number.isFinite(started) ? started : null
+  } catch {
+    return null
+  }
+}
+
+/** Processes executing the just-installed binary, not a previous build still mapped. */
+function currentBuildBridgePids() {
+  let psOutput = ""
+  try {
+    psOutput = execFileSync("ps", ["-axo", "pid=,command="], {
+      encoding: "utf-8",
+    })
+  } catch {
+    return []
+  }
+
+  let binaryMtimeMs = 0
+  try {
+    binaryMtimeMs = fs.statSync(binaryPath).mtimeMs
+  } catch {
+    return []
+  }
+
+  const pids = []
+  for (const line of psOutput.split("\n")) {
+    const match = line.trim().match(/^(\d+)\s+(.*)$/)
+    if (!match) continue
+    const pid = Number.parseInt(match[1], 10)
+    const command = match[2] || ""
+    if (!Number.isFinite(pid)) continue
+    if (command !== binaryPath && !command.startsWith(`${binaryPath} `)) {
+      continue
+    }
+    const started = processStartMs(pid)
+    // Install replaces the file, then the extension or this script execs it.
+    // A process that started earlier still has the previous inode mapped.
+    if (started != null && started + 2000 < binaryMtimeMs) continue
+    pids.push(pid)
+  }
+  return pids.filter((pid) => pid !== process.pid && isAlive(pid))
+}
+
+function installedBridgeIsListening(port, statusCode) {
+  if (statusCode !== 200) return false
+  const listening = new Set(portOwnerPids(port))
+  return currentBuildBridgePids().some((pid) => listening.has(pid))
+}
+
 function requestBridgeJson(port, caCertPath, requestPath, timeoutMs) {
   const ca = fs.existsSync(caCertPath) ? fs.readFileSync(caCertPath) : undefined
 
@@ -644,18 +699,23 @@ function waitForHealth(
   const startedAt = Date.now()
 
   return new Promise((resolve) => {
+    let childExited = false
+    const finish = (ok, replaced = false) => {
+      resolve({ ok, replaced, childExited })
+    }
     const retry = () => {
-      if (!isAlive(childPid) || Date.now() - startedAt >= timeoutMs) {
-        resolve(false)
+      if (Date.now() - startedAt >= timeoutMs) {
+        finish(false)
         return
       }
       setTimeout(attempt, 500)
     }
     const attempt = () => {
-      if (!isAlive(childPid)) {
-        resolve(false)
+      if (Date.now() - startedAt >= timeoutMs) {
+        finish(false)
         return
       }
+      if (childPid && !isAlive(childPid)) childExited = true
       const req = https.get(
         {
           hostname: "localhost",
@@ -667,17 +727,28 @@ function waitForHealth(
         },
         (res) => {
           res.resume()
-          const healthy =
+          const listening = portOwnerPids(port)
+          const ownChildHealthy =
             process.platform === "win32"
               ? res.statusCode === 200 && isAlive(childPid)
               : healthMatchesChild(
                   res.statusCode,
                   childPid,
                   isAlive(childPid),
-                  portOwnerPids(port)
+                  listening
                 )
-          if (healthy) resolve(true)
-          else retry()
+          // The extension host kills a bridge it did not spawn (no control
+          // token) and starts its own copy of the same binary. That
+          // replacement is a successful pack restart.
+          const replacementHealthy = installedBridgeIsListening(
+            port,
+            res.statusCode
+          )
+          if (ownChildHealthy || replacementHealthy) {
+            finish(true, !ownChildHealthy && replacementHealthy)
+            return
+          }
+          retry()
         }
       )
 
@@ -701,6 +772,26 @@ async function main() {
 
   const { env, port, dataDir, caCertPath } = resolveConfig()
   fs.mkdirSync(env.AGENT_VIBES_LOG_DIR, { recursive: true })
+
+  const alreadyCurrent = currentBuildBridgePids()
+  if (alreadyCurrent.length > 0) {
+    console.log(
+      `[restart:bridge] Installed bridge already running (${alreadyCurrent.join(", ")}); waiting for health`
+    )
+    const adopted = await waitForHealth(port, caCertPath, alreadyCurrent[0])
+    if (adopted.ok) {
+      console.log(
+        `[restart:bridge] Bridge is healthy on https://localhost:${port} ` +
+          `(dataDir=${dataDir}, trace=${env.CURSOR_PROTOCOL_TRACE_FILE})`
+      )
+      warnIfCursorWindowsNeedReload()
+      return
+    }
+    console.warn(
+      "[restart:bridge] Installed bridge did not become healthy; replacing it"
+    )
+  }
+
   await assertSafeToRestartBridge(port, caCertPath)
   await stopExistingBridge(port)
   rotateLogFile()
@@ -724,7 +815,12 @@ async function main() {
   }
 
   const healthy = await waitForHealth(port, caCertPath, child.pid)
-  if (healthy) {
+  if (healthy.ok) {
+    if (healthy.replaced) {
+      console.log(
+        "[restart:bridge] Extension host replaced the spawned bridge with its own healthy instance"
+      )
+    }
     console.log(
       `[restart:bridge] Bridge restarted successfully on https://localhost:${port} ` +
         `(dataDir=${dataDir}, trace=${env.CURSOR_PROTOCOL_TRACE_FILE})`
@@ -733,9 +829,12 @@ async function main() {
     return
   }
 
+  const reason = healthy.childExited
+    ? "The spawned bridge exited before /health succeeded"
+    : `Timed out after ${STARTUP_HEALTH_TIMEOUT_MS}ms`
   throw new Error(
     `Bridge restart did not pass health check on port ${port}. ` +
-      `Timed out after ${STARTUP_HEALTH_TIMEOUT_MS}ms. ` +
+      `${reason}. ` +
       `Check ${LOG_FILE} or run "Agent Vibes: Restart Server" in Cursor.`
   )
 }

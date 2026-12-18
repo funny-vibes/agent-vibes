@@ -10,6 +10,7 @@ import {
   Put,
   Req,
 } from "@nestjs/common"
+import { ApiOperation, ApiTags } from "@nestjs/swagger"
 import type { FastifyRequest } from "fastify"
 import type {
   RegisteredWorkspaceFolder,
@@ -58,6 +59,7 @@ function readWorkspaceFolders(value: unknown): RegisteredWorkspaceFolder[] {
   })
 }
 
+@ApiTags("Agent Input Control")
 @Controller("api/agent-input")
 export class WorkspacePreferenceController {
   constructor(
@@ -65,6 +67,10 @@ export class WorkspacePreferenceController {
   ) {}
 
   @Put("workspaces/:instanceId")
+  @ApiOperation({
+    summary:
+      "Register workspace folders for an IDE instance (loopback + control token)",
+  })
   synchronizeWorkspace(
     @Req() request: FastifyRequest,
     @Headers("authorization") authorization: string | undefined,
@@ -87,6 +93,10 @@ export class WorkspacePreferenceController {
   }
 
   @Delete("workspaces/:instanceId")
+  @ApiOperation({
+    summary:
+      "Unregister workspace folders for an IDE instance (loopback + control token)",
+  })
   removeWorkspace(
     @Req() request: FastifyRequest,
     @Headers("authorization") authorization: string | undefined,
@@ -100,6 +110,10 @@ export class WorkspacePreferenceController {
   }
 
   @Get("projects/:composerId")
+  @ApiOperation({
+    summary:
+      "Get project picker state for a composer chat (loopback + control token)",
+  })
   getProjects(
     @Req() request: FastifyRequest,
     @Headers("authorization") authorization: string | undefined,
@@ -110,6 +124,10 @@ export class WorkspacePreferenceController {
   }
 
   @Put("projects/:composerId")
+  @ApiOperation({
+    summary:
+      "Select active project folder for a composer chat (loopback + control token)",
+  })
   selectProject(
     @Req() request: FastifyRequest,
     @Headers("authorization") authorization: string | undefined,

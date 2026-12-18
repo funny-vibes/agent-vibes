@@ -31,6 +31,7 @@ export const CMD = {
   OPEN_CLAUDE_API_ACCOUNTS: "agentVibes.openClaudeApiAccounts",
   OPEN_KIRO_ACCOUNTS: "agentVibes.openKiroAccounts",
   SYNC_KIRO_IDE: "agentVibes.syncKiroIDE",
+  SYNC_KIRO_CLI: "agentVibes.syncKiroCLI",
   GENERATE_CERT: "agentVibes.generateCert",
   ENABLE_FORWARDING: "agentVibes.enableForwarding",
   DISABLE_FORWARDING: "agentVibes.disableForwarding",
@@ -41,7 +42,10 @@ export const CMD = {
   APPLY_CURSOR_CHECKSUMS: "agentVibes.applyCursorChecksums",
   APPLY_CURSOR_BRIDGE_ENDPOINT_PATCH:
     "agentVibes.applyCursorBridgeEndpointPatch",
+  DISABLE_CURSOR_BRIDGE_ENDPOINT_PATCH:
+    "agentVibes.disableCursorBridgeEndpointPatch",
   APPLY_CURSOR_IDLE_KILLER_PATCH: "agentVibes.applyCursorIdleKillerPatch",
+  DISABLE_CURSOR_IDLE_KILLER_PATCH: "agentVibes.disableCursorIdleKillerPatch",
   ENABLE_AGENT_INPUT_DOCK_PATCH: "agentVibes.enableAgentInputDockPatch",
   DISABLE_AGENT_INPUT_DOCK_PATCH: "agentVibes.disableAgentInputDockPatch",
   ENABLE_WORKSPACE_CONTROL_PATCH: "agentVibes.enableWorkspaceControlPatch",

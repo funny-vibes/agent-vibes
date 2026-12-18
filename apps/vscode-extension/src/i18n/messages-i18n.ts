@@ -53,21 +53,25 @@ const EN: Record<string, string> = {
   "checksums.unknownError": "Unknown error",
   "patches.resetFailed": "Failed to reset Cursor patches: {detail}",
   "patches.resetSummary":
-    "Reset {count} Cursor file(s). Fully restart Cursor to apply.",
+    "Reset {count} Cursor file(s) and turned off automatic re-apply. Fully restart Cursor to apply.",
   "patches.bridgeEndpointFailed":
-    "Failed to apply Cursor bridge endpoint patch: {detail}",
+    "Failed to update Cursor direct connection patch: {detail}",
   "patches.bridgeEndpointApplied":
     "Cursor will connect to Agent Vibes directly. Fully restart Cursor to apply.",
   "patches.bridgeEndpointAlreadyApplied":
     "Cursor already connects to Agent Vibes directly.",
   "patches.bridgeEndpointRepaired":
     "Cursor direct connection settings were repaired.",
+  "patches.bridgeEndpointDisabled":
+    "Cursor direct connection patch is disabled. Fully restart Cursor to apply.",
   "patches.idleKillerFailed":
-    "Failed to apply Cursor idle extension host patch: {detail}",
+    "Failed to update Cursor idle extension host patch: {detail}",
   "patches.idleKillerApplied":
     "Applied Cursor idle extension host patch. Fully restart Cursor to apply.",
   "patches.idleKillerAlreadyApplied":
     "Cursor idle extension host patch is already applied. Fully restart Cursor to apply.",
+  "patches.idleKillerDisabled":
+    "Cursor idle extension host patch is disabled. Fully restart Cursor to apply.",
   "patches.agentInputDockFailed":
     "Failed to update the Agent input dock: {detail}",
   "patches.agentInputDockApplied":
@@ -108,6 +112,13 @@ const EN: Record<string, string> = {
   "sync.antigravityTools.failed": "Sync failed: {message}",
   "sync.claude.failed": "Claude sync failed: {message}",
   "sync.codex.failed": "Codex sync failed: {message}",
+  "sync.kiro.success":
+    "Synced {count} account(s) from {source} ({total} total).",
+  "sync.kiro.failed": "{source} sync failed: {message}",
+  "sync.kiro.cliEmpty":
+    "No Kiro CLI credentials found. Run kiro-cli login first.",
+  "sync.kiro.ideEmpty":
+    "No Kiro IDE credentials found. Sign in to Kiro IDE first.",
   "sync.cpa.openLabel": "Import CPA JSONs",
   "sync.cpa.failed": "Codex CPA import failed: {message}",
   "sync.summaryWithDest": "{summary} → {dest}",
@@ -179,6 +190,13 @@ const EN: Record<string, string> = {
     "Kiro CLI signed in as {label}. Restart any open Kiro CLI session to apply.",
   "dash.kiro.forceCliLoginFailed": "Kiro CLI login failed: {message}",
   "dash.kiro.forceCliLoginFailedGeneric": "Kiro CLI login failed.",
+  "dash.kiro.importBridgeNotRunning":
+    "Start the Agent Vibes bridge before importing Kiro accounts.",
+  "dash.kiro.importNoResponse": "No import result received from the bridge.",
+  "dash.kiro.importNoTokens": "No valid credentials found in the JSON.",
+  "dash.kiro.importFailed": "Kiro import failed: {message}",
+  "dash.kiro.imported":
+    "Kiro: imported {imported} account(s), skipped {skipped} entry/entries.",
 
   // ── Manual context compaction ──
   "compact.bridgeNotRunning":
@@ -265,17 +283,21 @@ const ZH: Record<string, string> = {
   "checksums.unknownError": "未知错误",
   "patches.resetFailed": "重置 Cursor 补丁失败：{detail}",
   "patches.resetSummary":
-    "已还原 {count} 个 Cursor 文件。请完整重启 Cursor 以应用。",
-  "patches.bridgeEndpointFailed": "应用 Cursor 直连补丁失败：{detail}",
+    "已还原 {count} 个 Cursor 文件，并关闭自动再应用。请完整重启 Cursor 以应用。",
+  "patches.bridgeEndpointFailed": "更新 Cursor 直连补丁失败：{detail}",
   "patches.bridgeEndpointApplied":
     "Cursor 将直接连接 Agent Vibes。请完整重启 Cursor 以应用。",
   "patches.bridgeEndpointAlreadyApplied": "Cursor 已经直接连接 Agent Vibes。",
   "patches.bridgeEndpointRepaired": "已修复 Cursor 直连设置。",
-  "patches.idleKillerFailed": "应用 Cursor 空闲扩展宿主补丁失败：{detail}",
+  "patches.bridgeEndpointDisabled":
+    "已关闭 Cursor 直连补丁。请完整重启 Cursor 以应用。",
+  "patches.idleKillerFailed": "更新 Cursor 空闲扩展宿主补丁失败：{detail}",
   "patches.idleKillerApplied":
     "已应用 Cursor 空闲扩展宿主补丁。请完整重启 Cursor 以应用。",
   "patches.idleKillerAlreadyApplied":
     "Cursor 空闲扩展宿主补丁已生效。请完整重启 Cursor 以应用。",
+  "patches.idleKillerDisabled":
+    "已关闭 Cursor 空闲扩展宿主补丁。请完整重启 Cursor 以应用。",
   "patches.agentInputDockFailed": "更新 Agent 输入停靠失败：{detail}",
   "patches.agentInputDockApplied":
     "已启用 Agent 输入停靠。请完整重启 Cursor 以应用。",
@@ -307,6 +329,10 @@ const ZH: Record<string, string> = {
   "sync.antigravityTools.failed": "同步失败：{message}",
   "sync.claude.failed": "Claude 同步失败：{message}",
   "sync.codex.failed": "Codex 同步失败：{message}",
+  "sync.kiro.success": "已从 {source} 同步 {count} 个账号，当前共 {total} 个。",
+  "sync.kiro.failed": "{source} 同步失败：{message}",
+  "sync.kiro.cliEmpty": "未找到 Kiro CLI 凭证，请先运行 kiro-cli login 登录。",
+  "sync.kiro.ideEmpty": "未找到 Kiro IDE 凭证，请先在 Kiro IDE 中登录。",
   "sync.cpa.openLabel": "导入 CPA JSON",
   "sync.cpa.failed": "Codex CPA 导入失败：{message}",
   "sync.summaryWithDest": "{summary} → {dest}",
@@ -372,6 +398,13 @@ const ZH: Record<string, string> = {
     "Kiro CLI 已登录为 {label}，重启已打开的 Kiro CLI 会话生效。",
   "dash.kiro.forceCliLoginFailed": "Kiro CLI 登录失败：{message}",
   "dash.kiro.forceCliLoginFailedGeneric": "Kiro CLI 登录失败。",
+  "dash.kiro.importBridgeNotRunning":
+    "导入 Kiro 账号前请先启动 Agent Vibes 桥接。",
+  "dash.kiro.importNoResponse": "桥接未返回导入结果。",
+  "dash.kiro.importNoTokens": "JSON 中没有有效凭证。",
+  "dash.kiro.importFailed": "Kiro 导入失败：{message}",
+  "dash.kiro.imported":
+    "Kiro：已导入 {imported} 个账号，跳过 {skipped} 条记录。",
 
   // ── 手动上下文压缩 ──
   "compact.bridgeNotRunning": "Agent Vibes 桥接未启动，无法触发手动压缩。",
