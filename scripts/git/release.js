@@ -193,8 +193,8 @@ function step(message) {
   console.log(`\n> ${message}`)
 }
 
-function runNode(scriptPath) {
-  const result = spawnSync(process.execPath, [scriptPath], {
+function runNode(scriptPath, args = []) {
+  const result = spawnSync(process.execPath, [scriptPath, ...args], {
     cwd: ROOT,
     encoding: "utf8",
     stdio: "inherit",
