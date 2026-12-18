@@ -556,7 +556,8 @@ export class MessagesService implements OnModuleInit {
     dto: CreateMessageDto,
     route: ModelRouteResult,
     forwardHeaders?: Record<string, string>,
-    codexForwardHeaders?: CodexForwardHeaders
+    codexForwardHeaders?: CodexForwardHeaders,
+    abortSignal?: AbortSignal
   ): Promise<AnthropicResponse> {
     if (route.backend === "claude-api") {
       this.logger.log(`[ROUTE] Claude API backend | model: ${route.model}`)
@@ -614,9 +615,11 @@ export class MessagesService implements OnModuleInit {
           model: route.model,
           request,
         },
+        signal: abortSignal,
         execute: (dispatch) =>
           this.codexService.sendMessage(dispatch, {
             forwardHeaders: codexForwardHeaders,
+            abortSignal,
           }),
       })
     }
@@ -639,7 +642,8 @@ export class MessagesService implements OnModuleInit {
     forwardHeaders?: Record<string, string>,
     codexForwardHeaders?: CodexForwardHeaders,
     attemptedBackends: Set<string> = new Set(),
-    allowFallback = true
+    allowFallback = true,
+    abortSignal?: AbortSignal
   ): Promise<AnthropicResponse> {
     attemptedBackends.add(route.backend)
 
@@ -671,11 +675,12 @@ export class MessagesService implements OnModuleInit {
         routedDto,
         route,
         forwardHeaders,
-        codexForwardHeaders
+        codexForwardHeaders,
+        abortSignal
       )
       return response
     } catch (error) {
-      if (!allowFallback) throw error
+      if (!allowFallback || abortSignal?.aborted) throw error
       const fallback = this.modelRouter.getFallbackRoute(
         dto.model,
         route.backend
@@ -700,7 +705,9 @@ export class MessagesService implements OnModuleInit {
           fallback,
           forwardHeaders,
           codexForwardHeaders,
-          attemptedBackends
+          attemptedBackends,
+          true,
+          abortSignal
         )
       }
 
@@ -722,7 +729,8 @@ export class MessagesService implements OnModuleInit {
     route: ModelRouteResult,
     forwardHeaders?: Record<string, string>,
     codexForwardHeaders?: CodexForwardHeaders,
-    onResponseBoundary?: () => void
+    onResponseBoundary?: () => void,
+    abortSignal?: AbortSignal
   ): AsyncGenerator<string, void, unknown> {
     const acceptanceForValue = (_dispatch: unknown, event: string) => {
       const acceptance = this.acceptanceForRoutedStreamEvent(event)
@@ -799,9 +807,11 @@ export class MessagesService implements OnModuleInit {
           model: route.model,
           request,
         },
+        signal: abortSignal,
         execute: (dispatch) =>
           this.codexService.sendMessageStream(dispatch, {
             forwardHeaders: codexForwardHeaders,
+            abortSignal,
           }),
         acceptanceForValue,
       })
@@ -859,7 +869,8 @@ export class MessagesService implements OnModuleInit {
     forwardHeaders?: Record<string, string>,
     codexForwardHeaders?: CodexForwardHeaders,
     attemptedBackends: Set<string> = new Set(),
-    allowFallback = true
+    allowFallback = true,
+    abortSignal?: AbortSignal
   ): AsyncGenerator<string, void, unknown> {
     attemptedBackends.add(route.backend)
     let responseBoundaryCrossed = false
@@ -894,13 +905,14 @@ export class MessagesService implements OnModuleInit {
         codexForwardHeaders,
         () => {
           responseBoundaryCrossed = true
-        }
+        },
+        abortSignal
       )) {
         yield event
       }
       return
     } catch (error) {
-      if (!allowFallback) throw error
+      if (!allowFallback || abortSignal?.aborted) throw error
       const fallback = this.modelRouter.getFallbackRoute(
         dto.model,
         route.backend
@@ -926,7 +938,9 @@ export class MessagesService implements OnModuleInit {
           fallback,
           forwardHeaders,
           codexForwardHeaders,
-          attemptedBackends
+          attemptedBackends,
+          true,
+          abortSignal
         )
         return
       }
@@ -939,7 +953,8 @@ export class MessagesService implements OnModuleInit {
     dto: CreateMessageDto,
     forwardHeaders?: Record<string, string>,
     codexForwardHeaders?: CodexForwardHeaders,
-    requiredBackend?: "codex"
+    requiredBackend?: "codex",
+    abortSignal?: AbortSignal
   ): Promise<AnthropicResponse> {
     this.logger.log(
       `Request for model: ${dto.model}, stream: ${dto.stream || false}`
@@ -963,7 +978,8 @@ export class MessagesService implements OnModuleInit {
       forwardHeaders,
       codexForwardHeaders,
       new Set(),
-      !requiredBackend
+      !requiredBackend,
+      abortSignal
     )
   }
 
@@ -974,7 +990,8 @@ export class MessagesService implements OnModuleInit {
     dto: CreateMessageDto,
     forwardHeaders?: Record<string, string>,
     codexForwardHeaders?: CodexForwardHeaders,
-    requiredBackend?: "codex"
+    requiredBackend?: "codex",
+    abortSignal?: AbortSignal
   ): AsyncGenerator<string, void, unknown> {
     this.logger.log(`Streaming request for model: ${dto.model}`)
 
@@ -996,7 +1013,8 @@ export class MessagesService implements OnModuleInit {
       forwardHeaders,
       codexForwardHeaders,
       new Set(),
-      !requiredBackend
+      !requiredBackend,
+      abortSignal
     )
   }
 
