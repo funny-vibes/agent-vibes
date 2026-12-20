@@ -1319,7 +1319,9 @@ export function supportsCodexModelForTier(
 export function getCodexPublicModelIds(
   options: Omit<CursorDisplayModelOptions, "includeCodex"> = {}
 ): string[] {
-  return getCodexCursorDisplayModels(options).map((model) => model.name)
+  return getCodexCursorDisplayModels(options)
+    .filter((model) => !model.isHidden)
+    .map((model) => model.name)
 }
 
 export function isChatGptCodexModelSupported(modelId: string): boolean {

@@ -12,6 +12,7 @@ import {
   isGoogleStartupUpstreamCheckEnabled,
 } from "../../llm/google/startup-probe-policy"
 import type { CodexForwardHeaders } from "../../llm/openai/codex-header-utils"
+import { getCodexModelProfile } from "../../llm/openai/codex-model-catalog"
 import { CodexService } from "../../llm/openai/codex.service"
 import { OpenaiCompatService } from "../../llm/openai/openai-compat.service"
 import { getBackendCapability } from "../../llm/shared/backend-capability"
@@ -24,8 +25,10 @@ import {
   canPublicClaudeModelUseGoogle,
   canPublicClaudeModelUseKiro,
   getCodexPublicModelIds,
+  getCursorDisplayModel,
   getPublicModelMetadata,
   resolveCloudCodeModel,
+  resolveModelThinkingCapability,
 } from "../../llm/shared/model-registry"
 import {
   type BackendType,
@@ -1252,6 +1255,8 @@ export class MessagesService implements OnModuleInit {
         type: string
         display_name?: string
         max_input_tokens?: number
+        context_length?: number
+        capabilities?: string[]
       }
     >()
 
@@ -1303,6 +1308,52 @@ export class MessagesService implements OnModuleInit {
       return best > 0 ? best : undefined
     }
 
+    const resolveContextLength = (modelId: string): number | undefined => {
+      const codexProfile = getCodexModelProfile(modelId)
+      if (codexProfile?.context_window) {
+        return codexProfile.context_window
+      }
+      return resolveAdvertisedWindow(modelId)
+    }
+
+    const resolveCapabilities = (modelId: string): string[] => {
+      const codexProfile = getCodexModelProfile(modelId)
+      if (codexProfile) {
+        const caps: string[] = []
+        if (codexProfile.supported_reasoning_levels.length > 0) {
+          caps.push("reasoning")
+        }
+        if (codexProfile.input_modalities.includes("image")) {
+          caps.push("vision")
+        }
+        caps.push("tools")
+        if (codexProfile.input_modalities.includes("audio")) {
+          caps.push("audio_in")
+        }
+        caps.push("json_schema", "streaming")
+        return caps
+      }
+
+      const display = getCursorDisplayModel(modelId)
+      const resolved = resolveCloudCodeModel(modelId)
+      const caps: string[] = []
+      if (
+        display?.isThinking ||
+        Boolean(resolveModelThinkingCapability(modelId))
+      ) {
+        caps.push("reasoning")
+      }
+      if (display?.supportsImages !== false) {
+        caps.push("vision")
+      }
+      caps.push("tools")
+      if (resolved?.family === "gemini") {
+        caps.push("web_search", "audio_in")
+      }
+      caps.push("json_schema", "streaming")
+      return caps
+    }
+
     const addModel = (id: string, owner?: string) => {
       if (modelMap.has(id)) return
       const metadata = getPublicModelMetadata(id)
@@ -1323,12 +1374,18 @@ export class MessagesService implements OnModuleInit {
         type: "model",
         display_name: metadata?.displayName || resolved?.displayName,
         max_input_tokens: resolveAdvertisedWindow(id),
+        context_length: resolveContextLength(id),
+        capabilities: resolveCapabilities(id),
       })
     }
 
     // 1) Dynamic models discovered from Google backend
-    for (const modelId of this.googleModelCache.getAllModelIds()) {
-      addModel(modelId)
+    if (this.modelRouter.isGoogleAvailable) {
+      for (const modelId of this.googleModelCache.getAllModelIds()) {
+        if (canRouteViaGoogle(modelId)) {
+          addModel(modelId)
+        }
+      }
     }
 
     // 2) Compatibility aliases we intentionally keep for existing clients
@@ -1344,6 +1401,9 @@ export class MessagesService implements OnModuleInit {
         owned_by: "anthropic",
         type: "model",
         display_name: model.displayName,
+        max_input_tokens: resolveAdvertisedWindow(model.id),
+        context_length: resolveContextLength(model.id),
+        capabilities: resolveCapabilities(model.id),
       })
     }
 

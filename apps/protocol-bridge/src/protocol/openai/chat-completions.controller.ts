@@ -19,20 +19,14 @@ import type { FastifyReply, FastifyRequest } from "fastify"
 import { ApiKeyGuard } from "../../shared/api-key.guard"
 import { ChatCompletionsService } from "./chat-completions.service"
 import { renderOpenAiError } from "./openai-error"
-import type {
-  OpenAiChatCompletionRequest,
-  OpenAiCompletionRequest,
-  OpenAiResponsesRequest,
-} from "./openai-types"
+import type { OpenAiResponsesRequest } from "./openai-types"
 
 /**
- * OpenAI-compatible inbound endpoints.
+ * Native OpenAI Responses API inbound endpoint.
  *
- * Exposes the standard OpenAI surface so any OpenAI SDK pointed at this
- * bridge (baseURL = http://host:port/v1) works unchanged:
- *   - POST /v1/chat/completions
- *   - POST /v1/responses
- *   - POST /v1/completions      (legacy text completion)
+ * Exposes `POST /v1/responses` so OpenAI official SDKs pointed at this bridge
+ * (baseURL = http://host:port/v1) use the native Responses API directly.
+ * Legacy `/v1/chat/completions` and `/v1/completions` have been removed.
  *
  * Model listing (GET /v1/models) is served by the Anthropic MessagesController
  * which already registers that route; its payload carries OpenAI-compatible
@@ -138,78 +132,6 @@ export class ChatCompletionsController {
     )
   }
 
-  @Post("chat/completions")
-  @HttpCode(200)
-  @ApiOperation({ summary: "Create a chat completion (OpenAI API)" })
-  async createChatCompletion(
-    // Accept the raw plain body: the SEA esbuild bundle does not preserve the
-    // reflect-metadata that ValidationPipe needs, so DTO transforms would
-    // strip every field. Required fields are validated downstream. This
-    // matches the Anthropic MessagesController approach.
-    @Body() body: Record<string, unknown>,
-    @Res({ passthrough: true }) res?: FastifyReply
-  ) {
-    const provider = this.validateProvider(body)
-    if (provider) res?.header("X-Agent-Vibes-Provider", provider)
-    const req = body as unknown as OpenAiChatCompletionRequest
-    if (typeof req?.model !== "string" || req.model.trim() === "") {
-      throw this.buildMissingModelError()
-    }
-
-    const startedAt = Date.now()
-    const meta = {
-      endpoint: "/v1/chat/completions",
-      model: req.model,
-      stream: Boolean(req.stream),
-      startedAt,
-    }
-    const { controller, cleanup } = this.attachClientAbort(res, meta)
-
-    if (req.stream && res) {
-      try {
-        await this.streamResponse(
-          res,
-          this.chatCompletionsService.createChatCompletionStream(
-            req,
-            controller.signal
-          ),
-          controller,
-          undefined,
-          meta
-        )
-      } finally {
-        cleanup()
-      }
-      return
-    }
-
-    try {
-      const response = await this.chatCompletionsService.createChatCompletion(
-        req,
-        controller.signal
-      )
-      if (!controller.signal.aborted) {
-        this.logSlowCompletion(meta)
-      }
-      return response
-    } catch (error) {
-      const rendered = renderOpenAiError(error)
-      if (!controller.signal.aborted) {
-        this.logRequestFailure(
-          meta,
-          rendered.status,
-          rendered.body.error.message
-        )
-      }
-      if (res && rendered.retryAfterSeconds != null) {
-        res.header("Retry-After", String(rendered.retryAfterSeconds))
-      }
-      throw new HttpException(rendered.body, rendered.status)
-    } finally {
-      cleanup()
-    }
-  }
-
   @Post("responses")
   @HttpCode(200)
   @ApiOperation({ summary: "Create a response (OpenAI Responses API)" })
@@ -275,85 +197,6 @@ export class ChatCompletionsController {
       const response = await this.chatCompletionsService.createResponse(
         req,
         context
-      )
-      if (!controller.signal.aborted) {
-        this.logSlowCompletion(meta)
-      }
-      return response
-    } catch (error) {
-      const rendered = renderOpenAiError(error)
-      if (!controller.signal.aborted) {
-        this.logRequestFailure(
-          meta,
-          rendered.status,
-          rendered.body.error.message
-        )
-      }
-      if (res && rendered.retryAfterSeconds != null) {
-        res.header("Retry-After", String(rendered.retryAfterSeconds))
-      }
-      throw new HttpException(rendered.body, rendered.status)
-    } finally {
-      cleanup()
-    }
-  }
-
-  @Post("completions")
-  @HttpCode(200)
-  @ApiOperation({ summary: "Create a completion (OpenAI legacy API)" })
-  async createCompletion(
-    @Body() body: Record<string, unknown>,
-    @Res({ passthrough: true }) res?: FastifyReply
-  ) {
-    const req = body as unknown as OpenAiCompletionRequest
-    if (typeof req?.model !== "string" || req.model.trim() === "") {
-      throw this.buildMissingModelError()
-    }
-    if (req.prompt == null) {
-      throw new HttpException(
-        {
-          error: {
-            message: "you must provide a prompt parameter",
-            type: "invalid_request_error",
-            param: "prompt",
-            code: null,
-          },
-        },
-        400
-      )
-    }
-
-    const startedAt = Date.now()
-    const meta = {
-      endpoint: "/v1/completions",
-      model: req.model,
-      stream: Boolean(req.stream),
-      startedAt,
-    }
-    const { controller, cleanup } = this.attachClientAbort(res, meta)
-
-    if (req.stream && res) {
-      try {
-        await this.streamResponse(
-          res,
-          this.chatCompletionsService.createCompletionStream(
-            req,
-            controller.signal
-          ),
-          controller,
-          undefined,
-          meta
-        )
-      } finally {
-        cleanup()
-      }
-      return
-    }
-
-    try {
-      const response = await this.chatCompletionsService.createCompletion(
-        req,
-        controller.signal
       )
       if (!controller.signal.aborted) {
         this.logSlowCompletion(meta)

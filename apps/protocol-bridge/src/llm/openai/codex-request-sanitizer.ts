@@ -5,8 +5,26 @@ export function isPrefixedCodexItemId(value: unknown): value is string {
   return typeof value === "string" && /^[^_]+_.+$/s.test(value)
 }
 
+export interface PrepareCodexRequestOptions {
+  /**
+   * True when sending to OpenAI's official API endpoint with an API key
+   * (api.openai.com/v1/responses). False when sending to ChatGPT's Codex OAuth
+   * backend (chatgpt.com/backend-api/codex/responses), which requires
+   * `instructions` to be a string and rejects `max_output_tokens`, `temperature`,
+   * and `top_p`.
+   */
+  isApiKeyMode?: boolean
+}
+
+const OAUTH_UNSUPPORTED_FIELDS = [
+  "max_output_tokens",
+  "temperature",
+  "top_p",
+] as const
+
 export function prepareCodexRequestForSend<T extends Record<string, unknown>>(
-  request: T
+  request: T,
+  options?: PrepareCodexRequestOptions
 ): T {
   let changed = false
   let input = request.input
@@ -35,6 +53,19 @@ export function prepareCodexRequestForSend<T extends Record<string, unknown>>(
     })
   }
 
+  const isOAuthSlot = options?.isApiKeyMode === false
+  const needsDefaultInstructions =
+    isOAuthSlot && typeof request.instructions !== "string"
+  const hasUnsupportedOAuthField =
+    isOAuthSlot &&
+    OAUTH_UNSUPPORTED_FIELDS.some((field) =>
+      Object.prototype.hasOwnProperty.call(request, field)
+    )
+
+  if (needsDefaultInstructions || hasUnsupportedOAuthField) {
+    changed = true
+  }
+
   if (!changed) return request
 
   const next = { ...request, input } as Record<string, unknown>
@@ -42,6 +73,14 @@ export function prepareCodexRequestForSend<T extends Record<string, unknown>>(
     next.prompt_cache_key = promptCacheKey
   } else {
     delete next.prompt_cache_key
+  }
+  if (needsDefaultInstructions) {
+    next.instructions = ""
+  }
+  if (hasUnsupportedOAuthField) {
+    for (const field of OAUTH_UNSUPPORTED_FIELDS) {
+      delete next[field]
+    }
   }
   return next as T
 }

@@ -3806,7 +3806,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
   ): Promise<AnthropicResponse> {
     const requestStartedAt = Date.now()
     const conversationId = this.getLocalProjectionKey(request)
-    const preparedCodexRequest = prepareCodexRequestForSend(codexRequest)
+    const preparedCodexRequest = prepareCodexRequestForSend(codexRequest, {
+      isApiKeyMode: this.isApiKeyMode(slot),
+    })
     const requestBody = JSON.stringify(preparedCodexRequest)
     const url = this.buildUrl(slot, "responses")
     const headers = this.buildHeaders(slot, token, true, {
@@ -4033,7 +4035,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
 
     const buildWsBody = (requestForSend: Record<string, unknown>) =>
       this.wsService.buildWebSocketRequestBody(
-        prepareCodexRequestForSend(requestForSend),
+        prepareCodexRequestForSend(requestForSend, {
+          isApiKeyMode: this.isApiKeyMode(slot),
+        }),
         {
           useResponsesLite: this.usesResponsesLite(modelName, slot),
           forwardHeaders,
@@ -4505,7 +4509,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
           { ...nativeRequest },
           this.getUpstreamIdentity(request)
         )
-        warmupBody = prepareCodexRequestForSend(warmupBody)
+        warmupBody = prepareCodexRequestForSend(warmupBody, {
+          isApiKeyMode: this.isApiKeyMode(slot),
+        })
         const wsBody = this.wsService.buildWarmupRequestBody(warmupBody, {
           useResponsesLite: this.usesResponsesLite(modelName, slot),
           forwardHeaders,
@@ -4819,7 +4825,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
   ): AsyncGenerator<string, void, unknown> {
     const requestStartedAt = Date.now()
     const conversationId = this.getLocalProjectionKey(request)
-    const preparedCodexRequest = prepareCodexRequestForSend(codexRequest)
+    const preparedCodexRequest = prepareCodexRequestForSend(codexRequest, {
+      isApiKeyMode: this.isApiKeyMode(slot),
+    })
     this.capturePreparedWireInput(
       capturePreparedWireInput,
       preparedCodexRequest
@@ -5182,7 +5190,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
         this.logger.debug(
           `[Codex][WS Request][Payload] ${summarizeCodexRequestForLogs(
             this.wsService.buildWebSocketRequestBody(
-              prepareCodexRequestForSend(codexRequest),
+              prepareCodexRequestForSend(codexRequest, {
+                isApiKeyMode: this.isApiKeyMode(slot),
+              }),
               {
                 useResponsesLite: this.usesResponsesLite(modelName, slot),
                 forwardHeaders,
@@ -5294,7 +5304,9 @@ export class CodexService implements OnModuleInit, ProviderAdapter {
         abortListenerAttached = true
       }
       this.captureCodexUpgradeQuota(ws, slot, modelName)
-      const preparedCodexRequest = prepareCodexRequestForSend(codexRequest)
+      const preparedCodexRequest = prepareCodexRequestForSend(codexRequest, {
+        isApiKeyMode: this.isApiKeyMode(slot),
+      })
       this.capturePreparedWireInput(
         capturePreparedWireInput,
         preparedCodexRequest
