@@ -3,6 +3,7 @@ import {
   CodexResponsesService,
   type CodexResponsesContext,
 } from "./codex-responses.service"
+import { OpenaiCompatResponsesService } from "./openai-compat-responses.service"
 import { Injectable, Logger } from "@nestjs/common"
 import { MessagesService } from "../anthropic/messages.service"
 import type { AnthropicResponse } from "../../shared/anthropic"
@@ -47,7 +48,8 @@ export class ChatCompletionsService {
 
   constructor(
     private readonly messagesService: MessagesService,
-    private readonly codexResponses: CodexResponsesService
+    private readonly codexResponses: CodexResponsesService,
+    private readonly openaiCompatResponses: OpenaiCompatResponsesService
   ) {}
 
   // ── Chat Completions ──────────────────────────────────────────────────
@@ -121,6 +123,14 @@ export class ChatCompletionsService {
         "model"
       )
     }
+    const nativeCompat = this.openaiCompatResponses.shouldHandle(req, context)
+    if (nativeCompat.handle) {
+      return this.openaiCompatResponses.create(
+        req,
+        context,
+        nativeCompat.accountKey
+      )
+    }
     if (this.codexResponses.usesCodex(req.model))
       return this.codexResponses.create(req, context)
     const dto = translateOpenAiResponseToCreateMessage(req)
@@ -149,6 +159,15 @@ export class ChatCompletionsService {
         "The model is not available through provider: codex",
         "model"
       )
+    }
+    const nativeCompat = this.openaiCompatResponses.shouldHandle(req, context)
+    if (nativeCompat.handle) {
+      yield* this.openaiCompatResponses.stream(
+        req,
+        context,
+        nativeCompat.accountKey
+      )
+      return
     }
     if (this.codexResponses.usesCodex(req.model)) {
       yield* this.codexResponses.stream(req, context)

@@ -1,5 +1,6 @@
 import { GptRequestError } from "../../llm/shared/gpt-api-contract"
 import { CodexApiError } from "../../llm/openai/codex-api-error"
+import { OpenaiFilesError } from "../../llm/openai/openai-files.service"
 import { CodexRealtimeServiceError } from "../../llm/openai/codex-voice-call"
 /**
  * OpenAI-compatible error envelope mapper.
@@ -76,6 +77,20 @@ function openAiErrorCodeFromStatus(status: number): string | null {
  * response and the SSE error writer so they stay in sync.
  */
 export function renderOpenAiError(error: unknown): OpenAiErrorRendering {
+  if (error instanceof OpenaiFilesError) {
+    return {
+      status: error.status,
+      body: {
+        error: {
+          message: error.message,
+          type: openAiErrorTypeFromStatus(error.status),
+          param: error.param,
+          code: error.code,
+        },
+      },
+    }
+  }
+
   if (
     error instanceof GptRequestError ||
     error instanceof CodexRealtimeServiceError

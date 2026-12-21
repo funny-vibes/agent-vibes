@@ -1109,30 +1109,80 @@ export class OpenaiCompatService implements OnModuleInit {
     model: string,
     endpoint: "audio/transcriptions" | "audio/speech"
   ) {
+    return this.acquireNativeApiAccount({
+      model,
+      endpoint,
+      defaultLabel: "OpenAI-compatible audio",
+    })
+  }
+
+  /**
+   * Lease an OpenAI-compatible API-key account for native platform endpoints
+   * such as `/v1/files` and native `/v1/responses` passthrough.
+   *
+   * When `accountKey` is provided, only that exact account is returned (so
+   * account-scoped `file_id`s are never sent to a different OpenAI org).
+   * When `preferOfficial` is true and no `accountKey` is pinned, official
+   * `api.openai.com` accounts are tried before third-party compatible relays.
+   */
+  acquireNativeApiAccount(options: {
+    endpoint: string
+    model?: string
+    accountKey?: string
+    preferOfficial?: boolean
+    defaultLabel?: string
+  }) {
     if (!this.isAvailable()) return null
-    const account = this.nextAccount(model)
+    const targetModel = options.model || ""
+    let account: OpenaiCompatAccount | undefined
+
+    if (options.accountKey) {
+      account = this.accounts.find(
+        (candidate) =>
+          candidate.stateKey === options.accountKey &&
+          !isAccountDisabled(candidate)
+      )
+      if (!account) return null
+    } else if (options.preferOfficial) {
+      const officialAccounts = this.accounts.filter(
+        (candidate) =>
+          !isAccountDisabled(candidate) &&
+          isOfficialOpenAiBaseUrl(candidate.baseUrl)
+      )
+      if (officialAccounts.length > 0) {
+        const picked = pickAvailableAccount(officialAccounts, targetModel, 0)
+        account = picked?.account ?? officialAccounts[0]
+      }
+    }
+
+    if (!account) {
+      account = this.nextAccount(targetModel)
+    }
+
     const base = account.baseUrl
       .replace(/\/(?:chat\/completions|responses)\/?$/, "")
       .replace(/\/+$/, "")
+    const normalizedEndpoint = options.endpoint.replace(/^\/+/, "")
     let settled = false
     return {
       accountKey: account.stateKey,
-      label: account.label || "OpenAI-compatible audio",
+      label: account.label || options.defaultLabel || "OpenAI-compatible API",
       accessToken: account.apiKey,
-      endpoint: `${base}/${endpoint}`,
-      headers: (_token: string) => this.buildHeadersForAccount(account, false),
+      endpoint: `${base}/${normalizedEndpoint}`,
+      headers: (_token: string, stream = false) =>
+        this.buildHeadersForAccount(account, stream),
       dispatcher: this.buildProxyAgentForAccount(account),
       refreshAccessToken: (_reason: string) => Promise.resolve(null),
       accept: () => {
         if (!settled) {
           settled = true
-          this.markAccountHealthy(account, model)
+          this.markAccountHealthy(account, targetModel)
         }
       },
       reject: (status: number, detail: string) => {
         if (!settled) {
           settled = true
-          this.buildHttpFailureError(account, status, detail, model)
+          this.buildHttpFailureError(account, status, detail, targetModel)
         }
       },
       abandon: () => {

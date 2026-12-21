@@ -487,6 +487,7 @@ ${empty}
 ${sep}
 ${line(`${c.orange}${c.bold}API Endpoints${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1/responses        ${c.dim}·· OpenAI Responses API (native)${c.reset}`)}
+${line(`  ${c.purple}POST${c.reset} /v1/files            ${c.dim}·· OpenAI Files API (video/files)${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1/messages         ${c.dim}·· Anthropic Messages API (native)${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1beta/models/*     ${c.dim}·· Google Gemini API (native)${c.reset}`)}
 ${line(`  ${c.purple}POST${c.reset} /v1/realtime/calls   ${c.dim}·· Codex Realtime Voice${c.reset}`)}
