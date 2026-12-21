@@ -1,6 +1,9 @@
 import { OpenaiCompatModule } from "../../llm/openai/openai-compat.module"
 import { AudioController } from "./audio.controller"
 import { FileAudioService } from "../../llm/openai/file-audio.service"
+import { OpenaiFilesService } from "../../llm/openai/openai-files.service"
+import { FilesController } from "./files.controller"
+import { OpenaiCompatResponsesService } from "./openai-compat-responses.service"
 import { RealtimeCallStore } from "./realtime-call-store"
 import { ModelModule } from "../../llm/shared/model.module"
 import { CodexResponsesService } from "./codex-responses.service"
@@ -34,13 +37,16 @@ import { RealtimeController } from "./realtime.controller"
   controllers: [
     AudioController,
     ChatCompletionsController,
+    FilesController,
     ImagesController,
     RealtimeController,
   ],
   providers: [
     FileAudioService,
+    OpenaiFilesService,
     ChatCompletionsService,
     CodexResponsesService,
+    OpenaiCompatResponsesService,
     ImageJobStore,
     RealtimeCallStore,
     RequiredApiKeyGuard,

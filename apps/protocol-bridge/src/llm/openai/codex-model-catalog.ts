@@ -179,10 +179,10 @@ export function getCodexModelProfile(
 
 export function listCodexModelProfiles(scope?: string): CodexModelProfile[] {
   if (scope) return [...(remote.get(scope) ?? bundled).values()]
-  const ids = new Set([
-    ...bundled.keys(),
-    ...[...remote.values()].flatMap((c) => [...c.keys()]),
-  ])
+  const ids =
+    remote.size > 0
+      ? new Set([...remote.values()].flatMap((c) => [...c.keys()]))
+      : new Set(bundled.keys())
   return [...ids]
     .map((id) => getCodexModelProfile(id)!)
     .sort((a, b) => a.priority - b.priority)

@@ -50,7 +50,7 @@ export function registerContentTypeParsers(
 
   fastify.addContentTypeParser(
     /^multipart\/form-data(?:\s*;.*)?$/i,
-    { parseAs: "buffer", bodyLimit: 26 * 1024 * 1024 },
+    { parseAs: "buffer", bodyLimit: 52 * 1024 * 1024 },
     (_request, body, done) => done(null, body)
   )
 
